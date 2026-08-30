@@ -120,7 +120,7 @@ There are some unusual things, but we want best compile/performance yes? Install
 ```
 
 ### Credits
-- Grok/GLM - Was used to produce this program in 1 prompt (with research added from GLM 5.3), that then took an additional fair amount of re-prompts to fix/fine tune, but I was impressed none-the-less with Groks recent advancements in 2026/08.
+- Grok/GLM/Claude - Complete program from 1 prompt in Grok (with research added from GLM 5.3), that got the framework there, then took an additional fair amount of re-prompts in various systems to fix/complete/tune, but I was impressed with Groks recent advancements around 2026/08.
 - FFMpeg - Thanks for the Library, which awesomely has, downloadable CPU binary and Vulkan compile option, thats my usual preferred installation options.
 - Spacy - For the Output file labeling simplification, something I will be carrying over to other projects possibly is intelligent file labeling, ie its not just for history slots on the chatbot.
 
