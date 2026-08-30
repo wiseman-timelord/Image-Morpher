@@ -56,5 +56,5 @@ Selection; Options = 1-3, Browse = B, Generate = G, Exit = X:
 
 ### Development:
 Currently it installs correct, but is fading instead of morphing...
-1. It is morphing based on facial recognition between 2 images, however, this is not great, and its somewhat random, but looks like a bad morphs done programatically, and NOT a fade. Can this be improved?
-2. Possibly we could integrate qwen 3 instuct VL 4b image reading, in order to know better how to morph things, ie coordinates that would work best? Actually find the characters or items consistent with both images, and map them out, to produce a solid morph?!
+1. It is morphing based on facial recognition between 2 images, however, this is not great, and its somewhat random, but looks like a bad morphs done programmatically. Can this be improved?
+2. We could integrate, "Huihui-Qwen3-VL-4B-Thinking-abliterated" and "Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF", in order to assess the image, then determine commonalities between images, and plot those out roughly, and then know better what is morphing where, or however it would be done best. Possibly this will result in a better morph.
