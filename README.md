@@ -96,7 +96,13 @@ There are some unusual things, but we want best compile/performance yes? Install
 - Vulkan Driver/Card - You should have Vulkan installed, I am using 1.4 driver with a 1.3 card.
 - MSVC - Build Tools, Cmake, MsBuild. 
 
-### Scripts:
+### Notation
+- During installation and if compiling, use Task Manager to check for activity of threads, and if there is still high activity, then it will still be compiling, most likely.
+
+### Install / Run
+- You will need to ensure the things that require internet access such as git or cmake or msys2, this may require you to allow through firewall for each one, re-running installer repeating to re-trigger the access for each new one that had to be installed.
+
+### Scripts
 ```
 .\launcher.py (initialization/shutdown, main loop)
 .\installer.py (install requirements, download tools, create jsons)
