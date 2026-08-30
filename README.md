@@ -236,6 +236,4 @@ The search results also mention tools like **Python Image Morpher (PIM)** 【tur
 3. **They lack the integration and automation:** Your goal is a seamless, automated pipeline from images to video, which is best achieved by combining the power of OpenCV/Dlib for processing and FFmpeg for encoding.
 
 By leveraging the recommended stack, you are building a professional-grade, extensible, and automated morphing tool. This approach gives you the most control and produces the highest quality results. Good luck with your project
-```
-
-Lets make this program. Go. When done present all scripts in a zip. Remember file structure mentioned.
+`````
