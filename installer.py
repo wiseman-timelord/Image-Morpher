@@ -24,11 +24,21 @@ VENV = ROOT / "VENV"
 OUTPUT = ROOT / "output"
 TEMP = ROOT / "temp"
 
+# FFmpeg is compiled here instead of under ROOT. Windows' 260-char MAX_PATH
+# limit is easy to hit once FFmpeg's object-file tree (deeply nested
+# libavcodec/x86/... paths) is combined with a long install path like
+# "C:\Media_Files\Image-Morph\Image-Moph_v0.02\...". A short, fixed,
+# top-level path avoids that no matter where the app itself is installed,
+# and it persists across clean/reinstalls of the app folder.
+TEMP_COMPILE_ROOT = Path(r"C:\TEMP_COMPILE")
+
 # Current known-good URLs (Aug 2026)
 FFMPEG_ZIP = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 FFMPEG_7Z  = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z"
 FFMPEG_GIT_7Z = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-git-essentials.7z"
 FFMPEG_SRC = "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.0.1.zip"
+FFMPEG_SRC_TAG = "n9.0.1"  # git tag used for the automated compile path
+YASM_URL = "https://www.tortall.net/projects/yasm/releases/yasm-1.3.0-win64.exe"
 DLIB_MODEL_URL = "http://dlib.net/files/shape_predictor_68_face_landmarks.dat.bz2"
 SPACY_MODEL = "en_core_web_sm"
 
@@ -43,6 +53,12 @@ def run(cmd, cwd=None, check=True, capture=False):
 def ensure_dirs():
     for d in [DATA, OUTPUT, TEMP]:
         d.mkdir(parents=True, exist_ok=True)
+
+
+def ensure_temp_compile_dir() -> Path:
+    """Create (if needed) the short, fixed compile working directory."""
+    TEMP_COMPILE_ROOT.mkdir(parents=True, exist_ok=True)
+    return TEMP_COMPILE_ROOT
 
 
 def venv_python():
@@ -558,10 +574,48 @@ def install_ffmpeg_prebuilt(force: bool = False) -> str:
 # FFmpeg compile path (guided)
 # ---------------------------------------------------------------------------
 
+def _posix_path(p: Path) -> str:
+    """Convert a Windows path to the MSYS2/posix form bash expects (C:\\x -> /c/x)."""
+    s = str(p).replace("\\", "/")
+    if len(s) >= 2 and s[1] == ":":
+        s = "/" + s[0].lower() + s[2:]
+    return s
+
+
+def _run_msys_bash(bash_exe: Path, subsystem: str, script: str, log_path: Path, timeout: int) -> bool:
+    """
+    Run a script inside the MSYS2 environment (ucrt64/mingw64 subsystem) via a
+    headless bash.exe -lc invocation (NOT the msys2.exe interactive launcher --
+    that one just opens a terminal window and takes no useful CLI args, which
+    is why running "msys2 --help" from cmd does nothing visible).
+    Combined stdout/stderr is appended to log_path so failures are diagnosable
+    without having to rerun a 30-90 minute build. Returns True on exit code 0.
+    """
+    env = os.environ.copy()
+    env["MSYSTEM"] = subsystem.upper()
+    env["CHERE_INVOKING"] = "1"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with open(log_path, "a", encoding="utf-8", errors="replace") as logf:
+            logf.write(f"\n$ {script}\n")
+            logf.flush()
+            proc = subprocess.run([str(bash_exe), "-lc", script], env=env,
+                                  stdout=logf, stderr=subprocess.STDOUT, timeout=timeout)
+        return proc.returncode == 0
+    except subprocess.TimeoutExpired:
+        with open(log_path, "a", encoding="utf-8") as logf:
+            logf.write(f"\n!!! TIMED OUT after {timeout}s\n")
+        return False
+    except Exception as e:
+        with open(log_path, "a", encoding="utf-8") as logf:
+            logf.write(f"\n!!! EXCEPTION: {e}\n")
+        return False
+
+
 def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     print("\n=== FFmpeg (compile optimized – advanced) ===")
-    print("  This path prepares an optimal build for your hardware.")
-    print("  Full automated compile requires MSYS2 + many packages.")
+    print("  This path builds FFmpeg from source with Vulkan + CPU-optimized flags.")
+    print("  This can take 20-90+ minutes depending on your machine.")
     print()
 
     # Record recommended configure flags
@@ -577,17 +631,18 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         # Prefer 1.3 feature set even if driver reports 1.4
         print("  Vulkan detected – enabling Vulkan backend (targeting 1.3 features).")
 
-    print("  Recommended configure line for your machine:")
+    print("  Configure line for your machine:")
     print()
     print("  ./configure " + " \\\n            ".join(flags))
     print()
-    print("  Suggested make: make -j" + str(calc_default_threads(cpu["logical_cores"])))
+    threads = calc_default_threads(cpu["logical_cores"])
+    print("  Build threads: make -j" + str(threads))
     print()
 
     # Check for MSYS2 (PATH + common locations)
-    msys = find_msys2_bash()
+    msys_bash = find_msys2_bash()
     msys_root = find_msys2_root()
-    if msys is None:
+    if msys_bash is None:
         print("  MSYS2 not found (checked PATH and common install dirs).")
         print("  To compile yourself:")
         print("    1. Install MSYS2 from https://www.msys2.org/")
@@ -595,17 +650,94 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         print("       pacman -S --needed base-devel mingw-w64-ucrt-x86_64-toolchain \\")
         print("                         mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-devel \\")
         print("                         mingw-w64-ucrt-x86_64-shaderc git")
-        print("    3. Download source: " + FFMPEG_SRC)
-        print("    4. Run the configure line above, then make -jN && make install")
+        print("    3. git clone --branch " + FFMPEG_SRC_TAG + " --depth 1 https://github.com/FFmpeg/FFmpeg.git")
+        print("    4. Run the configure line above, then make -jN")
         print("  After building, copy ffmpeg.exe into data\\ffmpeg\\bin\\")
+        print("  Or: return to the FFmpeg Options menu and choose 'Download for CPU'.")
         return ""
 
-    print(f"  MSYS2 detected: {msys_root}")
-    print("  Attempting automated compile is experimental.")
-    print("  For reliability the pre-built path is still recommended for most users.")
-    # We stop short of a full multi-hour compile automation here; the hardware
-    # profile is recorded so the main program can still use optimal threads.
-    return ""
+    subsystem = "ucrt64" if (msys_root / "ucrt64" / "bin").is_dir() else "mingw64"
+    print(f"  MSYS2 detected: {msys_root}  (using {subsystem})")
+
+    compile_root = ensure_temp_compile_dir()
+    print(f"  Compiling in: {compile_root}  (kept short to avoid MAX_PATH issues)")
+    log_path = compile_root / "build.log"
+    log_path.unlink(missing_ok=True)
+
+    pkg_prefix = "mingw-w64-ucrt-x86_64" if subsystem == "ucrt64" else "mingw-w64-x86_64"
+    packages = [
+        "base-devel", "git", "diffutils", "make", "pkgconf",
+        f"{pkg_prefix}-toolchain", f"{pkg_prefix}-nasm",
+        f"{pkg_prefix}-vulkan-headers", f"{pkg_prefix}-vulkan-loader",
+        f"{pkg_prefix}-shaderc",
+    ]
+    print("  Installing/verifying MSYS2 build packages (this can take a while)...")
+    pac_script = "pacman -S --needed --noconfirm " + " ".join(packages)
+    if not _run_msys_bash(msys_bash, subsystem, pac_script, log_path, timeout=1800):
+        print(f"  Package installation FAILED. See log: {log_path}")
+        return ""
+    print("  Build packages OK.")
+
+    src_dir = compile_root / "ffmpeg-src"
+    posix_root = _posix_path(compile_root)
+    posix_src = _posix_path(src_dir)
+
+    if not (src_dir / "configure").is_file():
+        print(f"  Fetching FFmpeg source ({FFMPEG_SRC_TAG}, shallow clone)...")
+        clone_script = (
+            f"cd '{posix_root}' && rm -rf ffmpeg-src && "
+            f"git clone --branch {FFMPEG_SRC_TAG} --depth 1 "
+            f"https://github.com/FFmpeg/FFmpeg.git ffmpeg-src"
+        )
+        if not _run_msys_bash(msys_bash, subsystem, clone_script, log_path, timeout=900):
+            print(f"  Source download FAILED. See log: {log_path}")
+            return ""
+    else:
+        print("  Existing FFmpeg source found, reusing.")
+
+    print("  Configuring (validates flags before the long build step)...")
+    configure_script = f"cd '{posix_src}' && ./configure " + " ".join(flags)
+    if not _run_msys_bash(msys_bash, subsystem, configure_script, log_path, timeout=600):
+        print("  configure FAILED - this system cannot produce this exact build.")
+        print(f"  See log: {log_path}")
+        return ""
+
+    print(f"  Building with make -j{threads}  (this is the long step)...")
+    make_script = f"cd '{posix_src}' && make -j{threads}"
+    if not _run_msys_bash(msys_bash, subsystem, make_script, log_path, timeout=7200):
+        print(f"  make FAILED - build did not complete. See log: {log_path}")
+        return ""
+
+    built_exe = src_dir / "ffmpeg.exe"
+    if not built_exe.is_file():
+        print(f"  Build finished but ffmpeg.exe was not produced. See log: {log_path}")
+        return ""
+
+    # A binary that builds fine but silently lacks --enable-vulkan is worse
+    # than no binary at all: it *looks* installed while quietly running
+    # CPU-only, which is exactly the "poor performance despite compiling for
+    # their GPU" trap you flagged. Verify before accepting it.
+    if vulkan.get("present"):
+        try:
+            r = subprocess.run([str(built_exe), "-buildconf"],
+                               capture_output=True, text=True, timeout=15)
+            buildconf = (r.stdout or "") + (r.stderr or "")
+        except Exception as e:
+            print(f"  Could not verify build config: {e}")
+            return ""
+        if "--enable-vulkan" not in buildconf:
+            print("  Build succeeded but Vulkan support is NOT compiled in.")
+            print("  Refusing to install this as a 'Vulkan' build.")
+            print(f"  See log: {log_path}")
+            return ""
+        print("  Verified: Vulkan support confirmed in build config.")
+
+    ffdir = DATA / "ffmpeg"
+    (ffdir / "bin").mkdir(parents=True, exist_ok=True)
+    dest = ffdir / "bin" / "ffmpeg.exe"
+    shutil.copy2(built_exe, dest)
+    print(f"  FFmpeg (compiled) ready: {dest}")
+    return str(dest)
 
 
 # ---------------------------------------------------------------------------
@@ -686,6 +818,54 @@ def write_constants(cpu: dict, vulkan: dict, ffmpeg_path: str, install_type: str
     with open(ini, "w", encoding="utf-8") as f:
         config.write(f)
     print("  constants.ini updated with full hardware profile.")
+
+
+def run_maintenance(ff_type: str):
+    """
+    Housekeeping pass, run just before the final install summary: remove
+    leftover partial downloads/extraction scratch, clear the per-run frame
+    temp folder, and -- only once a compiled binary has actually been copied
+    out of it -- remove the C:\\TEMP_COMPILE working tree so repeated installs
+    don't slowly fill the drive. On a FAILED compile the tree (and its
+    build.log) is intentionally left in place for troubleshooting.
+    """
+    print("\n=== Maintenance ===")
+    removed_any = False
+
+    for name in ("ffmpeg-essentials.zip", "ffmpeg-essentials.7z",
+                 "ffmpeg-git-essentials.7z", "shape_predictor_68_face_landmarks.dat.bz2"):
+        p = DATA / name
+        if p.is_file():
+            print(f"  Removing leftover download: {p.name}")
+            p.unlink(missing_ok=True)
+            removed_any = True
+
+    extract_tmp = DATA / "_ffmpeg_extract"
+    if extract_tmp.exists():
+        print("  Removing extraction scratch folder...")
+        shutil.rmtree(extract_tmp, ignore_errors=True)
+        removed_any = True
+
+    if TEMP.exists() and any(TEMP.iterdir()):
+        print("  Clearing temp\\ frame-scratch folder...")
+        for f in TEMP.iterdir():
+            try:
+                if f.is_file():
+                    f.unlink()
+                elif f.is_dir():
+                    shutil.rmtree(f, ignore_errors=True)
+            except OSError:
+                pass
+        removed_any = True
+
+    if ff_type in ("compile_vulkan", "compile_cpu") and TEMP_COMPILE_ROOT.exists():
+        print(f"  Removing compile working directory: {TEMP_COMPILE_ROOT}")
+        shutil.rmtree(TEMP_COMPILE_ROOT, ignore_errors=True)
+        removed_any = True
+
+    if not removed_any:
+        print("  Nothing to clean up.")
+    print("  Maintenance complete.")
 
 
 def print_status(cpu=None, vulkan=None):
@@ -870,7 +1050,17 @@ def _try_silent_install_nasm_yasm():
                 ok = r.returncode == 0 or have("yasm")
             except Exception:
                 ok = False
-        # winget id for yasm is less reliable; skip if no choco
+        # winget has no reliable yasm package id, and choco isn't present on
+        # every machine (this is likely why it's shown as permanently
+        # missing). Fall back to the official portable .exe directly.
+        if not ok and not have("yasm"):
+            tools_dir = DATA / "tools"
+            tools_dir.mkdir(parents=True, exist_ok=True)
+            yasm_exe = tools_dir / "yasm.exe"
+            if not yasm_exe.is_file():
+                download_with_retries(YASM_URL, yasm_exe, "YASM (portable)", max_attempts=3)
+            if yasm_exe.is_file():
+                os.environ["PATH"] = str(tools_dir) + os.pathsep + os.environ.get("PATH", "")
         results["yasm"] = "installed" if have("yasm") else "still missing"
     else:
         results["yasm"] = "already present"
@@ -1182,7 +1372,7 @@ def show_ffmpeg_options_menu() -> str:
         print()
         print("      1. Download for CPU")
         print()
-        print("      2. Compile for Vulkan")
+        print("      2. Compile for Vulkan  (20-90+ min, fails hard - no auto-fallback)")
         print()
         print()
         print()
@@ -1243,8 +1433,35 @@ def show_gpu_selection_menu(device_list: list) -> int:
         time.sleep(1)
 
 
+def fail_compile_and_exit():
+    """
+    Hard-stop the installer on a failed Vulkan compile. We deliberately do NOT
+    fall back to a different FFmpeg build than what was selected: silently
+    substituting the prebuilt CPU binary would let the installer report "OK"
+    while the program actually runs without the Vulkan acceleration the user
+    asked for and selected a specific GPU for -- a confusing, worse outcome
+    than a clear failure here.
+    """
+    print()
+    print("!" * 80)
+    print("  VULKAN COMPILE FAILED")
+    print("!" * 80)
+    print("  The automated Vulkan build could not be completed on this system.")
+    print(f"  Full build log: {TEMP_COMPILE_ROOT / 'build.log'}")
+    print()
+    print("  This installer will not silently substitute a different FFmpeg build.")
+    print("  To proceed:")
+    print("    1. Re-run this installer.")
+    print("    2. At the FFmpeg Options menu, choose '1. Download for CPU'")
+    print("       instead of '2. Compile for Vulkan'.")
+    print("!" * 80)
+    input("\nPress Enter to close...")
+    sys.exit(1)
+
+
 def apply_ffmpeg_choice(cpu, vulkan, force=False) -> tuple:
-    """Honour the global FFMPEG_MODE set by the opening menu."""
+    """Honour the global FFMPEG_MODE set by the opening menu.
+    No cross-mode fallback: see fail_compile_and_exit()."""
     global FFMPEG_MODE
     mode = (FFMPEG_MODE or "prebuilt").lower()
 
@@ -1254,11 +1471,9 @@ def apply_ffmpeg_choice(cpu, vulkan, force=False) -> tuple:
     if mode == "compile":
         path = install_ffmpeg_compile(cpu, vulkan)
         if not path:
-            print("\n  Compile path did not produce a binary.")
-            print("  Falling back to pre-built download...")
-            path = install_ffmpeg_prebuilt(force=True)
-            return path, "prebuilt_fallback"
-        return path, "compile_vulkan"
+            fail_compile_and_exit()  # never returns
+        label = "compile_vulkan" if vulkan.get("present") else "compile_cpu"
+        return path, label
     return ffmpeg_present(), "none"
 
 
@@ -1283,6 +1498,7 @@ def do_clean(pre_vulkan=None):
     ff_path, ff_type = apply_ffmpeg_choice(cpu, vulkan, force=True)
     install_dlib_model(force=True)
     write_constants(cpu, vulkan, ff_path, ff_type)
+    run_maintenance(ff_type)
     print_status(cpu, vulkan)
     print("\nClean install finished.")
 
@@ -1305,6 +1521,7 @@ def do_check(pre_vulkan=None):
     ff_path, ff_type = apply_ffmpeg_choice(cpu, vulkan, force=(FFMPEG_MODE == "compile"))
     install_dlib_model(force=False)
     write_constants(cpu, vulkan, ff_path or ffmpeg_present(), ff_type)
+    run_maintenance(ff_type)
     print_status(cpu, vulkan)
     print("\nCheck / complete finished.")
 
