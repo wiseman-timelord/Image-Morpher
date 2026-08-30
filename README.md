@@ -1,5 +1,5 @@
 # Image-Morph
-Status: Beta (It sort-of morphed, it uses facial recognition or something. This will be improved later, I have some ideas in development.)
+Status: Beta (It morphed using facial recognition or something. This will be improved later, I have some ideas in development. Vulkan install does not work currently)
 
 ### Description:
 A, Python ~3.12 and Windows ~10, program, to simply programatically morph between 2 images selected by user, into 480p/720p 30/60 FPS, while doing so on either, CPU or Vulkan. It does not have GUI, we have text display, as you can see below. For filenames, it erge labels of 2 images using spacy, to create "OutputFileLabel_000.Ext" For whatever extension are currently configured. After generation of specified morph video then summary display, press enter to return to menu. Installer works like my other installer, to a .venv for isolation of python library versioning. The program generates ini/json, while program loads both and saves settings to json.
