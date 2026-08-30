@@ -25,7 +25,7 @@ DEFAULTS = {
     "image2": "",
     "size": "720p",
     "fps": 30,
-    "duration": 10,
+    "duration": 2,
     "format": "mp4",
     "compression": "Regular",
     "output_dir": str(OUTPUT_DIR),
@@ -38,7 +38,7 @@ SIZE_MAP = {
 }
 
 FPS_OPTIONS = [15, 30]
-DURATION_OPTIONS = [5, 10, 15, 20, 30, 45, 60]
+DURATION_OPTIONS = [1, 2, 3, 4, 5]
 FORMAT_OPTIONS = ["gif", "mp4", "avi", "mpeg"]
 COMPRESSION_OPTIONS = ["Quality", "Regular", "Compact"]
 

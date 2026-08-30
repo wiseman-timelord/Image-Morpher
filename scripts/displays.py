@@ -107,16 +107,23 @@ def configure_output_options():
         clear_screen()
         print_header("Configure Output Options")
         print()
-        print(f"  1. Size         [{settings.get('size')}]   options: {list(SIZE_MAP.keys())}")
-        print(f"  2. FPS          [{settings.get('fps')}]   options: {FPS_OPTIONS}")
-        print(f"  3. Duration (s) [{settings.get('duration')}]   options: {DURATION_OPTIONS}")
-        print(f"  4. Format       [{settings.get('format')}]   options: {FORMAT_OPTIONS}")
-        print(f"  5. Compression  [{settings.get('compression')}]   options: {COMPRESSION_OPTIONS}")
         print()
-        print("  B. Back to Main Menu")
+        print()
+        print(f"    1. Size         [{settings.get('size')}]   options: {list(SIZE_MAP.keys())}")
+        print()
+        print(f"    2. FPS          [{settings.get('fps')}]   options: {FPS_OPTIONS}")
+        print()
+        print(f"    3. Duration (s) [{settings.get('duration')}]   options: {DURATION_OPTIONS}")
+        print()
+        print(f"    4. Format       [{settings.get('format')}]   options: {FORMAT_OPTIONS}")
+        print()
+        print(f"    5. Compression  [{settings.get('compression')}]   options: {COMPRESSION_OPTIONS}")
+        print()
+        print()
+        print()
         print()
         print_footer()
-        choice = input("Selection: ").strip().upper()
+        choice = input("Selection; Menu Options = 1-5, Back to Main = B: ").strip().upper()
 
         if choice == "B":
             break
@@ -125,9 +132,9 @@ def configure_output_options():
             if val in SIZE_MAP:
                 settings["size"] = val
                 save_settings()
-                print("Updated.")
+                print("Size updated.")
             else:
-                print("Invalid.")
+                print("Invalid size.")
             pause()
         elif choice == "2":
             try:
@@ -135,21 +142,21 @@ def configure_output_options():
                 if val in FPS_OPTIONS:
                     settings["fps"] = val
                     save_settings()
-                    print("Updated.")
+                    print("FPS updated.")
                 else:
-                    print("Invalid.")
+                    print("Invalid FPS.")
             except ValueError:
                 print("Invalid number.")
             pause()
         elif choice == "3":
             try:
-                val = int(input(f"Enter duration {DURATION_OPTIONS}: ").strip())
+                val = int(input(f"Enter duration in seconds {DURATION_OPTIONS}: ").strip())
                 if val in DURATION_OPTIONS:
                     settings["duration"] = val
                     save_settings()
-                    print("Updated.")
+                    print("Duration updated.")
                 else:
-                    print("Invalid.")
+                    print("Invalid duration. Choose one of", DURATION_OPTIONS)
             except ValueError:
                 print("Invalid number.")
             pause()
@@ -158,32 +165,32 @@ def configure_output_options():
             if val in FORMAT_OPTIONS:
                 settings["format"] = val
                 save_settings()
-                print("Updated.")
+                print("Format updated.")
             else:
-                print("Invalid.")
+                print("Invalid format.")
             pause()
         elif choice == "5":
             val = input(f"Enter compression {COMPRESSION_OPTIONS}: ").strip().capitalize()
             if val in COMPRESSION_OPTIONS:
                 settings["compression"] = val
                 save_settings()
-                print("Updated.")
+                print("Compression updated.")
             else:
-                print("Invalid.")
+                print("Invalid compression.")
+            pause()
+        else:
+            print("Invalid selection.")
             pause()
 
 
 def show_status_line(frame: int, total: int, size_so_far_gb: float):
-    """Single-line status for the morphing loop."""
-    used, free = get_ram_stats()
-    pct = (frame / total * 100) if total else 0
+    """Update progress on the same line (fixed width to avoid scroll)."""
     bar_len = 30
     filled = int(bar_len * frame / total) if total else 0
     bar = "#" * filled + "-" * (bar_len - filled)
-    sys.stdout.write(
-        f"\r  [{bar}] {pct:5.1f}%  Frame {frame}/{total}  "
-        f"RAM {used}/{free} GB  SizeSoFar {size_so_far_gb:.3f} GB   "
-    )
+    line = f"  Progress: [{bar}] ({size_so_far_gb:.3f} GB)"
+    line = (line + " " * 60)[:60]
+    sys.stdout.write(chr(13) + line)
     sys.stdout.flush()
 
 
@@ -191,14 +198,21 @@ def show_generation_header():
     clear_screen()
     print_header("Image-Morph: Generating...")
     print()
-    print(f"  Source 1 : {settings.get('image1')}")
-    print(f"  Source 2 : {settings.get('image2')}")
-    w, h = get_output_resolution()
-    print(f"  Output   : {w}x{h} @ {settings.get('fps')}fps  {settings.get('duration')}s  "
-          f"{settings.get('format')}  ({settings.get('compression')})")
-    print()
     print("  Recording frames to memory / temp, then encoding...")
     print()
+    from pathlib import Path
+    src1 = Path(settings.get("image1", "")).name or "(not set)"
+    src2 = Path(settings.get("image2", "")).name or "(not set)"
+    print(f"  Source 1: {src1}")
+    print(f"  Source 2: {src2}")
+    print()
+    w, h = get_output_resolution()
+    print(f"  Output: {w}x{h} @ {settings.get('fps')}fps  "
+          f"{settings.get('duration')}s  {settings.get('format')}  "
+          f"({settings.get('compression')})")
+    print()
+    sys.stdout.flush()
+
 
 
 def show_summary(output_path: str, elapsed: float, frame_count: int, final_size_mb: float):
