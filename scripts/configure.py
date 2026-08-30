@@ -68,21 +68,76 @@ def ensure_dirs():
         d.mkdir(parents=True, exist_ok=True)
 
 
+def _default_constants():
+    """Full schema so missing keys never break the main program."""
+    return {
+        "system": {
+            "python_version": "3.12",
+            "os_name": "Windows",
+            "os_version": "",
+            "platform": "win32",
+            "arch": "AMD64",
+        },
+        "cpu": {
+            "brand": "",
+            "logical_cores": str(os.cpu_count() or 4),
+            "default_threads": "4",
+            "avx": "false",
+            "avx2": "false",
+            "f16c": "false",
+            "fma": "false",
+            "sse4_2": "false",
+        },
+        "vulkan": {
+            "present": "false",
+            "api_version": "",
+            "driver_version": "",
+            "device_name": "",
+            "devices": "0",
+            "selected_index": "0",
+            "device_list": "",
+        },
+        "paths": {
+            "ffmpeg_bin": "",
+            "dlib_model": str(DLIB_MODEL),
+            "output_dir": "output",
+            "temp_dir": "temp",
+        },
+        "install": {
+            "type": "none",  # prebuilt | compile_vulkan | prebuilt_fallback | none
+            "ffmpeg_path_mode": "cpu",  # cpu | vulkan
+            "date": "",
+        },
+        "defaults": {k: str(v) for k, v in DEFAULTS.items()},
+    }
+
+
 def load_constants():
-    """Load constants.ini into global constants dict."""
+    """Load constants.ini into global constants dict; fill missing keys with defaults."""
     global constants
+    defaults = _default_constants()
     config = configparser.ConfigParser()
+    constants = {sec: dict(vals) for sec, vals in defaults.items()}
     if CONSTANTS_INI.exists():
         config.read(CONSTANTS_INI)
         for section in config.sections():
-            constants[section] = dict(config[section])
-    else:
-        constants = {
-            "system": {"python_version": "3.12", "os_name": "Windows", "os_version": "10"},
-            "paths": {"ffmpeg_bin": "", "dlib_model": str(DLIB_MODEL), "output_dir": "output", "temp_dir": "temp"},
-            "defaults": DEFAULTS.copy()
-        }
+            if section not in constants:
+                constants[section] = {}
+            for k, v in config[section].items():
+                constants[section][k] = v
     return constants
+
+
+def get_const(section: str, key: str, default: str = "") -> str:
+    """Safe lookup into constants."""
+    return str(constants.get(section, {}).get(key, default) or default)
+
+
+def is_vulkan_install() -> bool:
+    """True only when install explicitly targeted Vulkan compile path."""
+    t = get_const("install", "type", "none").lower()
+    mode = get_const("install", "ffmpeg_path_mode", "cpu").lower()
+    return mode == "vulkan" or "vulkan" in t or t == "compile_vulkan"
 
 
 def save_constants():

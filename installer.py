@@ -122,49 +122,166 @@ def calc_default_threads(logical_cores: int) -> int:
 
 
 def detect_vulkan() -> dict:
-    """Best-effort Vulkan detection."""
+    """
+    Best-effort multi-GPU Vulkan detection.
+    Tries vulkaninfo --summary and full vulkaninfo; parses every GPUN: block.
+    """
     vk = {
         "present": False,
         "api_version": "",
         "driver_version": "",
         "device_name": "",
         "devices": 0,
+        "device_list": [],
+        "selected_index": 0,
     }
-    # vulkaninfo if on PATH
-    which = shutil.which("vulkaninfo")
-    if which:
-        try:
-            r = subprocess.run([which, "--summary"], capture_output=True, text=True, timeout=15)
-            out = r.stdout + r.stderr
-            m = re.search(r"apiVersion\s*=\s*([0-9.]+)", out)
-            if m:
-                vk["api_version"] = m.group(1)
-            m = re.search(r"driverVersion\s*=\s*([0-9.]+)", out)
-            if m:
-                vk["driver_version"] = m.group(1)
-            m = re.search(r"deviceName\s*=\s*(.+)", out)
-            if m:
-                vk["device_name"] = m.group(1).strip()
-            vk["devices"] = out.lower().count("gpuid") or (1 if "deviceName" in out else 0)
-            vk["present"] = True
-        except Exception:
-            pass
 
-    # Also check common Vulkan SDK / runtime paths
-    if not vk["present"]:
-        for p in [
+    which = shutil.which("vulkaninfo")
+    if not which:
+        for candidate in [
             Path(os.environ.get("VULKAN_SDK", "")) / "Bin" / "vulkaninfo.exe",
-            Path(r"C:\Windows\System32\vulkan-1.dll"),
         ]:
-            if p.exists():
-                vk["present"] = True
+            if candidate.is_file():
+                which = str(candidate)
                 break
+        if not which:
+            sdk_root = Path(r"C:\VulkanSDK")
+            if sdk_root.is_dir():
+                for sub in sorted(sdk_root.glob("*/Bin/vulkaninfo.exe"), reverse=True):
+                    which = str(sub)
+                    break
+
+    raw_outputs = []
+    if which:
+        for args in ([which, "--summary"], [which]):
+            try:
+                r = subprocess.run(args, capture_output=True, text=True, timeout=25)
+                raw_outputs.append((r.stdout or "") + "\n" + (r.stderr or ""))
+            except Exception:
+                pass
+
+    device_map = {}  # key -> {name, api, driver}
+
+    def ingest(out: str):
+        # Pattern A: GPU0: deviceName = ...
+        current = None
+        for line in out.splitlines():
+            m_hdr = re.match(r"\s*(GPU\d+)\s*:\s*$", line, re.I)
+            if m_hdr:
+                current = m_hdr.group(1).upper()
+                device_map.setdefault(current, {})
+                continue
+            m = re.match(r"\s*(GPU\d+)\s*:\s*(\w+)\s*=\s*(.+)", line, re.I)
+            if m:
+                gid = m.group(1).upper()
+                key = m.group(2).lower()
+                val = m.group(3).strip()
+                device_map.setdefault(gid, {})
+                if key in ("devicename", "device_name", "name"):
+                    device_map[gid]["name"] = val
+                elif key in ("apiversion", "api_version"):
+                    device_map[gid]["api"] = val
+                elif key in ("driverversion", "driver_version"):
+                    device_map[gid]["driver"] = val
+                continue
+            # Inside a GPU block (indented key = value)
+            if current:
+                m2 = re.match(r"\s+(\w+)\s*=\s*(.+)", line)
+                if m2:
+                    key = m2.group(1).lower()
+                    val = m2.group(2).strip()
+                    if key in ("devicename", "device_name", "name"):
+                        device_map[current]["name"] = val
+                    elif key in ("apiversion", "api_version"):
+                        device_map[current]["api"] = val
+                    elif key in ("driverversion", "driver_version"):
+                        device_map[current]["driver"] = val
+
+        # Pattern B: standalone deviceName lines (count occurrences)
+        names = re.findall(r"deviceName\s*=\s*(.+)", out, re.I)
+        apis = re.findall(r"apiVersion\s*=\s*([0-9.]+)", out, re.I)
+        drvs = re.findall(r"driverVersion\s*=\s*([^\n\r]+)", out, re.I)
+        if names and not any(d.get("name") for d in device_map.values()):
+            for i, name in enumerate(names):
+                gid = f"GPU{i}"
+                device_map.setdefault(gid, {})
+                device_map[gid]["name"] = name.strip()
+                if i < len(apis):
+                    device_map[gid]["api"] = apis[i].strip()
+                if i < len(drvs):
+                    device_map[gid]["driver"] = drvs[i].strip()
+
+    for out in raw_outputs:
+        ingest(out)
+
+    # Build ordered list GPU0, GPU1, ...
+    ordered_keys = sorted(
+        [k for k in device_map if re.match(r"GPU\d+$", k, re.I)],
+        key=lambda x: int(re.sub(r"\D", "", x) or 0),
+    )
+    # Deduplicate by device name (prefer first occurrence)
+    seen_names = set()
+    device_list = []
+    for k in ordered_keys:
+        block = device_map[k]
+        name = (block.get("name") or k).strip()
+        # skip empty / generic duplicates
+        key_name = name.lower()
+        if key_name in seen_names:
+            continue
+        seen_names.add(key_name)
+        device_list.append({
+            "index": len(device_list),
+            "name": name,
+            "api": (block.get("api") or "").strip(),
+            "driver": (block.get("driver") or "").strip(),
+        })
+
+    if device_list:
+        vk["present"] = True
+        vk["device_list"] = device_list
+        vk["devices"] = len(device_list)
+        vk["device_name"] = device_list[0]["name"]
+        vk["api_version"] = device_list[0].get("api", "")
+        vk["driver_version"] = device_list[0].get("driver", "")
+        vk["selected_index"] = 0
+    else:
+        # DLL presence only
+        for path in [
+            Path(r"C:\Windows\System32\vulkan-1.dll"),
+            Path(os.environ.get("VULKAN_SDK", "")) / "Bin" / "vulkan-1.dll",
+        ]:
+            if path.exists():
+                vk["present"] = True
+                vk["devices"] = 1
+                vk["device_list"] = [{
+                    "index": 0,
+                    "name": "Vulkan device (name unknown – install Vulkan SDK for listing)",
+                    "api": "",
+                    "driver": "",
+                }]
+                vk["device_name"] = vk["device_list"][0]["name"]
+                break
+
     return vk
 
 
-# ---------------------------------------------------------------------------
-# Download helper with retries + resume
-# ---------------------------------------------------------------------------
+def apply_vulkan_selection(vk: dict, index: int) -> dict:
+    """Set selected device fields from device_list[index]."""
+    devices = vk.get("device_list") or []
+    if not devices:
+        return vk
+    index = max(0, min(int(index), len(devices) - 1))
+    d = devices[index]
+    vk["selected_index"] = index
+    vk["device_name"] = d["name"]
+    if d.get("api"):
+        vk["api_version"] = d["api"]
+    if d.get("driver"):
+        vk["driver_version"] = d["driver"]
+    return vk
+
+
 
 def download_with_retries(url: str, dest: Path, desc: str, max_attempts: int = 6) -> bool:
     print(f"  Downloading {desc}...")
@@ -467,10 +584,11 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     print("  Suggested make: make -j" + str(calc_default_threads(cpu["logical_cores"])))
     print()
 
-    # Check for MSYS2
-    msys = Path(r"C:\msys64\usr\bin\bash.exe")
-    if not msys.is_file():
-        print("  MSYS2 not found at C:\\msys64.")
+    # Check for MSYS2 (PATH + common locations)
+    msys = find_msys2_bash()
+    msys_root = find_msys2_root()
+    if msys is None:
+        print("  MSYS2 not found (checked PATH and common install dirs).")
         print("  To compile yourself:")
         print("    1. Install MSYS2 from https://www.msys2.org/")
         print("    2. In MSYS2 UCRT64 shell:")
@@ -482,7 +600,8 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         print("  After building, copy ffmpeg.exe into data\\ffmpeg\\bin\\")
         return ""
 
-    print("  MSYS2 detected. Attempting automated compile is experimental.")
+    print(f"  MSYS2 detected: {msys_root}")
+    print("  Attempting automated compile is experimental.")
     print("  For reliability the pre-built path is still recommended for most users.")
     # We stop short of a full multi-hour compile automation here; the hardware
     # profile is recorded so the main program can still use optimal threads.
@@ -551,6 +670,10 @@ def write_constants(cpu: dict, vulkan: dict, ffmpeg_path: str, install_type: str
     config["vulkan"]["driver_version"] = vulkan.get("driver_version", "")
     config["vulkan"]["device_name"] = vulkan.get("device_name", "")
     config["vulkan"]["devices"] = str(vulkan.get("devices", 0))
+    config["vulkan"]["selected_index"] = str(vulkan.get("selected_index", 0))
+    # semicolon-separated list of all detected names for reference
+    names = [d.get("name", "") for d in (vulkan.get("device_list") or [])]
+    config["vulkan"]["device_list"] = "; ".join(names)
 
     config["paths"]["ffmpeg_bin"] = ffmpeg_path or ""
     config["paths"]["dlib_model"] = str(DATA / "shape_predictor_68_face_landmarks.dat")
@@ -580,7 +703,11 @@ def print_status(cpu=None, vulkan=None):
         print(f"  CPU cores        : {cpu.get('logical_cores')}  (default threads: {calc_default_threads(cpu.get('logical_cores',4))})")
         print(f"  AVX2/FMA/F16C    : {cpu.get('avx2')}/{cpu.get('fma')}/{cpu.get('f16c')}")
     if vulkan:
-        print(f"  Vulkan           : {'YES' if vulkan.get('present') else 'NO'}  {vulkan.get('api_version','')}  {vulkan.get('device_name','')}")
+        sel = vulkan.get("selected_index", 0)
+        n = vulkan.get("devices", 0)
+        extra = f"  [GPU {sel}/{max(0, n-1)}]" if n and n > 1 else ""
+        print(f"  Vulkan           : {'YES' if vulkan.get('present') else 'NO'}  "
+              f"{vulkan.get('api_version','')}  {vulkan.get('device_name','')}{extra}")
     print("=" * 70)
 
 
@@ -588,9 +715,415 @@ def print_status(cpu=None, vulkan=None):
 # FFmpeg choice – collected first, stored in globals, used later
 # ---------------------------------------------------------------------------
 
+
+
+def _tool_version(cmd_args, pattern=None) -> str:
+    """Run a command, return version string or empty."""
+    try:
+        r = subprocess.run(cmd_args, capture_output=True, text=True, timeout=12)
+        out = (r.stdout or "") + "\n" + (r.stderr or "")
+        if pattern:
+            m = re.search(pattern, out, re.I)
+            if m:
+                return m.group(1).strip() if m.lastindex else m.group(0).strip()
+        for line in out.splitlines():
+            line = line.strip()
+            if line:
+                return line[:80]
+    except Exception:
+        pass
+    return ""
+
+
+def _find_vs_installations() -> list:
+    """Locate Visual Studio / Build Tools roots via vswhere + known paths."""
+    roots = []
+    prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    prog = os.environ.get("ProgramFiles", r"C:\Program Files")
+    vswhere = Path(prog_x86) / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+    if vswhere.is_file():
+        try:
+            r = subprocess.run(
+                [str(vswhere), "-all", "-prerelease", "-property", "installationPath"],
+                capture_output=True, text=True, timeout=12,
+            )
+            if r.returncode == 0:
+                for line in r.stdout.splitlines():
+                    line = line.strip()
+                    if line and line not in roots:
+                        roots.append(line)
+        except Exception:
+            pass
+    for base in (prog_x86, prog):
+        for year in ("2022", "2019", "2017"):
+            for edition in ("BuildTools", "Enterprise", "Professional", "Community", "Preview"):
+                cand = str(Path(base) / "Microsoft Visual Studio" / year / edition)
+                if Path(cand).is_dir() and cand not in roots:
+                    roots.append(cand)
+    return roots
+
+
+def _find_cmake_bin() -> str:
+    """PATH first, then VS-bundled CMake (same strategy as Qwen cheat sheet)."""
+    which = shutil.which("cmake")
+    if which:
+        return which
+    for root in _find_vs_installations():
+        cmake_bin = Path(root) / "Common7" / "IDE" / "CommonExtensions" / "Microsoft" / "CMake" / "CMake" / "bin"
+        exe = cmake_bin / "cmake.exe"
+        if exe.is_file():
+            # Make usable for later subprocesses in this process
+            os.environ["PATH"] = str(cmake_bin) + os.pathsep + os.environ.get("PATH", "")
+            return str(exe)
+    return ""
+
+
+def _find_msbuild() -> str:
+    which = shutil.which("MSBuild") or shutil.which("msbuild")
+    if which:
+        return which
+    for root in _find_vs_installations():
+        for rel in (
+            Path("MSBuild") / "Current" / "Bin" / "MSBuild.exe",
+            Path("MSBuild") / "15.0" / "Bin" / "MSBuild.exe",
+        ):
+            exe = Path(root) / rel
+            if exe.is_file():
+                return str(exe)
+    return ""
+
+
+def _find_cl() -> str:
+    which = shutil.which("cl")
+    if which:
+        return which
+    # Search VC Tools under VS installs
+    for root in _find_vs_installations():
+        vc = Path(root) / "VC" / "Tools" / "MSVC"
+        if not vc.is_dir():
+            continue
+        for ver_dir in sorted(vc.iterdir(), reverse=True):
+            for arch in ("Hostx64/x64", "Hostx86/x64", "Hostx64/x86"):
+                cl = ver_dir / "bin" / arch.replace("/", os.sep) / "cl.exe"
+                if cl.is_file():
+                    return str(cl)
+    return ""
+
+
+def _try_silent_install_nasm_yasm():
+    """
+    Best-effort silent install of NASM (and YASM if easy).
+    Uses winget or chocolatey when available; never hard-fails the installer.
+    """
+    results = {}
+
+    def have(name):
+        return bool(shutil.which(name))
+
+    winget = shutil.which("winget")
+    choco = shutil.which("choco")
+
+    if not have("nasm"):
+        ok = False
+        if winget:
+            try:
+                r = subprocess.run(
+                    [winget, "install", "-e", "--id", "NASM.NASM",
+                     "--accept-package-agreements", "--accept-source-agreements",
+                     "--silent"],
+                    capture_output=True, text=True, timeout=300,
+                )
+                ok = r.returncode == 0 or have("nasm")
+            except Exception:
+                ok = False
+        if not ok and choco:
+            try:
+                r = subprocess.run(
+                    [choco, "install", "nasm", "-y"],
+                    capture_output=True, text=True, timeout=300,
+                )
+                ok = r.returncode == 0 or have("nasm")
+            except Exception:
+                ok = False
+        # Common install path not always on PATH immediately
+        if not have("nasm"):
+            for cand in [
+                Path(r"C:\Program Files\NASM\nasm.exe"),
+                Path(r"C:\Program Files (x86)\NASM\nasm.exe"),
+            ]:
+                if cand.is_file():
+                    os.environ["PATH"] = str(cand.parent) + os.pathsep + os.environ.get("PATH", "")
+                    ok = True
+                    break
+        results["nasm"] = "installed" if have("nasm") else "still missing"
+    else:
+        results["nasm"] = "already present"
+
+    if not have("yasm"):
+        ok = False
+        if choco:
+            try:
+                r = subprocess.run(
+                    [choco, "install", "yasm", "-y"],
+                    capture_output=True, text=True, timeout=300,
+                )
+                ok = r.returncode == 0 or have("yasm")
+            except Exception:
+                ok = False
+        # winget id for yasm is less reliable; skip if no choco
+        results["yasm"] = "installed" if have("yasm") else "still missing"
+    else:
+        results["yasm"] = "already present"
+
+    return results
+
+
+
+def find_msys2_root():
+    """Locate MSYS2 root: PATH, env, then common install dirs. Returns Path or None."""
+    candidates = []
+
+    for name in ("bash", "bash.exe"):
+        which = shutil.which(name)
+        if not which:
+            continue
+        wp = Path(which).resolve()
+        if wp.name.lower() in ("bash.exe", "bash") and wp.parent.name.lower() == "bin":
+            if wp.parent.parent.name.lower() == "usr":
+                candidates.append(wp.parent.parent.parent)
+            else:
+                candidates.append(wp.parent.parent)
+
+    for name in ("msys2_shell", "msys2_shell.cmd", "msys2", "msys2.exe"):
+        which = shutil.which(name)
+        if which:
+            candidates.append(Path(which).resolve().parent)
+
+    for key in ("MSYS2_ROOT", "MSYS2_PATH", "MSYSTEM_PREFIX"):
+        val = os.environ.get(key, "").strip()
+        if not val:
+            continue
+        pp = Path(val)
+        if pp.name.lower() in ("ucrt64", "mingw64", "clang64", "msys", "mingw32"):
+            candidates.append(pp.parent)
+        else:
+            candidates.append(pp)
+
+    for cand in [
+        Path(r"C:\msys64"),
+        Path(r"C:\tools\msys64"),
+        Path(r"C:\msys2"),
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "msys64",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "MSYS2",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "msys64",
+        Path.home() / "msys64",
+        Path.home() / "scoop" / "apps" / "msys2" / "current",
+    ]:
+        if cand and str(cand) not in (".", ""):
+            candidates.append(cand)
+
+    seen = set()
+    for root in candidates:
+        try:
+            root = Path(root).resolve()
+        except Exception:
+            continue
+        key = str(root).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        if (root / "usr" / "bin" / "bash.exe").is_file():
+            return root
+    return None
+
+
+def find_msys2_bash():
+    root = find_msys2_root()
+    if root is None:
+        return None
+    bash = root / "usr" / "bin" / "bash.exe"
+    return bash if bash.is_file() else None
+
+
+def find_msys_shaderc():
+    root = find_msys2_root()
+    if root is not None:
+        for sub in ("ucrt64", "mingw64", "clang64"):
+            glslc = root / sub / "bin" / "glslc.exe"
+            if glslc.is_file():
+                return glslc
+    which = shutil.which("glslc")
+    return Path(which) if which else None
+
+
+def collect_system_diagnosis() -> dict:
+    """Gather presence/version of tools needed for CPU and Vulkan install paths."""
+    # Attempt silent NASM/YASM before scoring
+    try:
+        _try_silent_install_nasm_yasm()
+    except Exception:
+        pass
+
+    info = {}
+
+    info["python"] = {
+        "ok": True,
+        "detail": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}  ({sys.executable})",
+    }
+    info["cpu_cores"] = {"ok": True, "detail": str(os.cpu_count() or "?")}
+
+    git = shutil.which("git")
+    ver = _tool_version([git, "--version"], r"git version\s+([\d.]+)") if git else ""
+    info["git"] = {"ok": bool(git), "detail": ver or (git or "not found")}
+
+    cmake = _find_cmake_bin()
+    ver = _tool_version([cmake, "--version"], r"cmake version\s+([\d.]+)") if cmake else ""
+    info["cmake"] = {"ok": bool(cmake), "detail": ver or (cmake or "not found")}
+
+    nasm = shutil.which("nasm")
+    if not nasm:
+        for cand in [Path(r"C:\Program Files\NASM\nasm.exe"), Path(r"C:\Program Files (x86)\NASM\nasm.exe")]:
+            if cand.is_file():
+                nasm = str(cand)
+                break
+    ver = _tool_version([nasm, "-v"], r"NASM version\s+([\d.]+)") if nasm else ""
+    info["nasm"] = {"ok": bool(nasm), "detail": ver or (nasm or "not found")}
+
+    yasm = shutil.which("yasm")
+    ver = _tool_version([yasm, "--version"], r"yasm\s+([\d.]+)") if yasm else ""
+    info["yasm"] = {"ok": bool(yasm), "detail": ver or (yasm or "not found")}
+
+    seven = shutil.which("7z") or shutil.which("7za")
+    if not seven:
+        for cand in [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"]:
+            if Path(cand).is_file():
+                seven = cand
+                break
+    info["seven_zip"] = {"ok": bool(seven), "detail": seven or "not found"}
+
+    msys_root = find_msys2_root()
+    msys_bash = find_msys2_bash()
+    msys_ok = msys_bash is not None
+    if msys_ok:
+        detail = str(msys_root)
+        if (msys_root / "ucrt64" / "bin").is_dir():
+            detail += "  (ucrt64)"
+        elif (msys_root / "mingw64" / "bin").is_dir():
+            detail += "  (mingw64)"
+    else:
+        detail = "not found (PATH or common dirs)"
+    info["msys2"] = {"ok": msys_ok, "detail": detail}
+
+    shaderc = find_msys_shaderc()
+    info["shaderc"] = {
+        "ok": shaderc is not None,
+        "detail": str(shaderc) if shaderc else "not found (MSYS package)",
+    }
+
+    vk = shutil.which("vulkaninfo")
+    if not vk:
+        for cand in [Path(os.environ.get("VULKAN_SDK", "")) / "Bin" / "vulkaninfo.exe"]:
+            if cand.is_file():
+                vk = str(cand)
+                break
+        sdk = Path(r"C:\VulkanSDK")
+        if not vk and sdk.is_dir():
+            for sub in sorted(sdk.glob("*/Bin/vulkaninfo.exe"), reverse=True):
+                vk = str(sub)
+                break
+    info["vulkaninfo"] = {"ok": bool(vk), "detail": vk or "not found"}
+
+    vkdll = Path(r"C:\Windows\System32\vulkan-1.dll")
+    info["vulkan_runtime"] = {"ok": vkdll.is_file(), "detail": str(vkdll) if vkdll.is_file() else "not found"}
+
+    vs_roots = _find_vs_installations()
+    if vs_roots:
+        # Prefer shortest display path
+        shown = vs_roots[0]
+        info["visual_studio"] = {"ok": True, "detail": shown}
+    else:
+        info["visual_studio"] = {"ok": False, "detail": "not found"}
+
+    cl = _find_cl()
+    info["msvc_cl"] = {"ok": bool(cl), "detail": cl or "not found"}
+
+    msb = _find_msbuild()
+    info["msbuild"] = {"ok": bool(msb), "detail": msb or "not found"}
+
+    return info
+
+
+def show_system_diagnosis(diag: dict, vulkan: dict):
+    """Compact diagnosis for ~25-line / 80-col console; wait for Enter."""
+    clear_screen()
+    print("=" * 80)
+    print("    Image-Morph: System Diagnosis")
+    print("=" * 80)
+
+    def short(detail: str, max_len: int = 42) -> str:
+        detail = (detail or "").strip()
+        if not detail:
+            return ""
+        # Prefer basename for absolute Windows paths
+        if "\\" in detail or "/" in detail:
+            # Keep trailing note in parentheses if present
+            note = ""
+            if "  (" in detail:
+                detail, note = detail.split("  (", 1)
+                note = "  (" + note
+            base = Path(detail.strip()).name or detail.strip()
+            # Special: keep C:\\msys64 hint when missing
+            if "not found" in detail.lower():
+                return detail.strip()[:max_len]
+            return (base + note)[:max_len]
+        return detail[:max_len]
+
+    def row(label, key, note=""):
+        item = diag.get(key, {})
+        status = "OK     " if item.get("ok") else "MISSING"
+        detail = short(item.get("detail", ""))
+        extra = f"  ({note})" if note and not item.get("ok") else ""
+        line = f"  [{status}] {label:<18} {detail}{extra}"
+        print(line[:79])
+
+    print("General")
+    row("Python", "python")
+    row("CPU cores", "cpu_cores")
+    row("Git", "git", "needed for source builds")
+    row("CMake", "cmake", "optional / VS-bundled OK")
+    row("NASM", "nasm", "recommended for FFmpeg asm")
+    row("YASM", "yasm", "optional")
+    row("7-Zip", "seven_zip", "needed for .7z archives")
+    print("Vulkan / compile path")
+    row("MSYS2", "msys2", "REQUIRED for compile")
+    row("shaderc/glslc", "shaderc", "Vulkan shaders")
+    row("vulkaninfo", "vulkaninfo", "GPU listing")
+    row("Vulkan runtime", "vulkan_runtime")
+    row("Visual Studio", "visual_studio", "optional for MSYS path")
+    row("MSVC cl.exe", "msvc_cl", "optional")
+    row("MSBuild", "msbuild", "optional")
+    print("Detected Vulkan GPUs")
+    devices = vulkan.get("device_list") or []
+    if not vulkan.get("present"):
+        print("  (none detected)")
+    elif not devices:
+        print(f"  Vulkan present but no device names parsed")
+    else:
+        for d in devices:
+            api = d.get("api", "")
+            # drop long driver blob for width
+            name = d.get("name", "")
+            line = f"  [{d['index']}] {name}  api={api}"
+            print(line[:79])
+    print()
+    print("=" * 80)
+    input("Press Enter to continue to install menus...")
+
+
 # Globals – set by the opening menus before any work begins
 INSTALL_MODE = None    # "clean" | "check"
 FFMPEG_MODE = None     # "prebuilt" | "compile"
+SELECTED_GPU_INDEX = 0 # index into vulkan device_list
 
 
 def clear_screen():
@@ -669,6 +1202,47 @@ def show_ffmpeg_options_menu() -> str:
         time.sleep(1)
 
 
+
+
+def show_gpu_selection_menu(device_list: list) -> int:
+    """
+    List Vulkan GPUs. Only call when len(device_list) > 1.
+    Returns selected 0-based index. Abandon = A exits.
+    """
+    n = len(device_list)
+    while True:
+        clear_screen()
+        print("=" * 80)
+        print("      Image-Morph: GPU Selection")
+        print("=" * 80)
+        print()
+        print()
+        print()
+        print()
+        print()
+        print()
+        print()
+        for i, d in enumerate(device_list, start=1):
+            name = d.get("name") or f"GPU {i - 1}"
+            print(f"      {i}. {name}")
+            print()
+        # pad blank lines for visual balance (up to ~2 options shown style)
+        for _ in range(max(0, 4 - n)):
+            print()
+            print()
+        print("=" * 80)
+        choice = input(f"Selection; Menu Options = 1-{n}, Abandon Install = A: ").strip().upper()
+        if choice == "A":
+            print("Exiting...")
+            sys.exit(0)
+        if choice.isdigit():
+            idx = int(choice)
+            if 1 <= idx <= n:
+                return idx - 1
+        print("Invalid selection.")
+        time.sleep(1)
+
+
 def apply_ffmpeg_choice(cpu, vulkan, force=False) -> tuple:
     """Honour the global FFMPEG_MODE set by the opening menu."""
     global FFMPEG_MODE
@@ -683,23 +1257,26 @@ def apply_ffmpeg_choice(cpu, vulkan, force=False) -> tuple:
             print("\n  Compile path did not produce a binary.")
             print("  Falling back to pre-built download...")
             path = install_ffmpeg_prebuilt(force=True)
-            return path, "prebuilt"
-        return path, "compiled"
+            return path, "prebuilt_fallback"
+        return path, "compile_vulkan"
     return ffmpeg_present(), "none"
+
 
 
 # ---------------------------------------------------------------------------
 # Main flows
 # ---------------------------------------------------------------------------
 
-def do_clean():
+def do_clean(pre_vulkan=None):
     print("\n*** CLEAN / PURGE INSTALL ***")
     print(f"  FFmpeg mode : {FFMPEG_MODE}")
     ensure_dirs()
     cpu = detect_cpu_features()
-    vulkan = detect_vulkan()
+    vulkan = pre_vulkan if pre_vulkan is not None else detect_vulkan()
+    vulkan = apply_vulkan_selection(vulkan, SELECTED_GPU_INDEX)
     print(f"  Detected CPU : {cpu.get('cpu_brand')}  ({cpu.get('logical_cores')} threads)")
-    print(f"  Vulkan       : {vulkan.get('present')}  {vulkan.get('api_version')}")
+    print(f"  Vulkan       : {vulkan.get('present')}  {vulkan.get('api_version')}  "
+          f"{vulkan.get('device_name')}")
 
     create_venv(force=True)
     install_packages(force=True)
@@ -710,12 +1287,13 @@ def do_clean():
     print("\nClean install finished.")
 
 
-def do_check():
+def do_check(pre_vulkan=None):
     print("\n*** CHECK / COMPLETE INSTALL ***")
     print(f"  FFmpeg mode : {FFMPEG_MODE}")
     ensure_dirs()
     cpu = detect_cpu_features()
-    vulkan = detect_vulkan()
+    vulkan = pre_vulkan if pre_vulkan is not None else detect_vulkan()
+    vulkan = apply_vulkan_selection(vulkan, SELECTED_GPU_INDEX)
     print_status(cpu, vulkan)
 
     if not venv_exists():
@@ -732,7 +1310,7 @@ def do_check():
 
 
 def main():
-    global INSTALL_MODE, FFMPEG_MODE
+    global INSTALL_MODE, FFMPEG_MODE, SELECTED_GPU_INDEX
 
     # ---- 1. Initialize ----
     print("=" * 70)
@@ -743,27 +1321,55 @@ def main():
     print()
     print("  Initializing...")
     ensure_dirs()
-    time.sleep(0.5)
+    # Detect Vulkan early so GPU menu can run before heavy work
+    early_vulkan = detect_vulkan()
+    n_gpu = len(early_vulkan.get("device_list") or [])
+    print(f"  Vulkan GPUs found: {n_gpu}")
+    for d in (early_vulkan.get("device_list") or []):
+        print(f"    [{d['index']}] {d['name']}")
+    time.sleep(0.3)
 
-    # ---- 2. Install Method menu (first interactive thing) ----
+    # ---- 1b. System Diagnosis (before any choice menus) ----
+    diagnosis = collect_system_diagnosis()
+    show_system_diagnosis(diagnosis, early_vulkan)
+
+    # ---- 2. Install Method menu ----
     INSTALL_MODE = show_install_method_menu()
 
     # ---- 3. FFmpeg Options menu ----
     FFMPEG_MODE = show_ffmpeg_options_menu()
 
-    # ---- 4. Proceed based on choices ----
+    # ---- 4. GPU Selection menu ----
+    # Only when compiling for Vulkan AND more than one Vulkan GPU is present.
+    # CPU/prebuilt path does not need a GPU choice.
+    device_list = early_vulkan.get("device_list") or []
+    SELECTED_GPU_INDEX = 0
+    if (FFMPEG_MODE == "compile"
+            and early_vulkan.get("present")
+            and len(device_list) > 1):
+        SELECTED_GPU_INDEX = show_gpu_selection_menu(device_list)
+        early_vulkan = apply_vulkan_selection(early_vulkan, SELECTED_GPU_INDEX)
+    elif device_list:
+        early_vulkan = apply_vulkan_selection(early_vulkan, 0)
+
+    # ---- 5. Proceed based on choices ----
     clear_screen()
     print("=" * 70)
     print("  Image-Morph Installer – running")
     print("=" * 70)
     print(f"  Install mode : {INSTALL_MODE}")
     print(f"  FFmpeg mode  : {FFMPEG_MODE}")
+    if early_vulkan.get("present"):
+        print(f"  GPU          : {early_vulkan.get('device_name', '(none)')}  "
+              f"(index {SELECTED_GPU_INDEX})")
+    else:
+        print("  GPU          : (no Vulkan detected)")
     print()
 
     if INSTALL_MODE == "clean":
-        do_clean()
+        do_clean(early_vulkan)
     else:
-        do_check()
+        do_check(early_vulkan)
 
     print("\nYou can now run the main program from the batch menu.")
     input("\nPress Enter to close...")
