@@ -4,23 +4,6 @@ Status: Beta (it sort-of morphed, it definitely wasn't a fade)
 ### Description:
 A, Python ~3.12 and Windows ~10, program, to simply programatically morph between 2 images selected by user, into 480p/720p 30/60 FPS, while doing so on either, CPU or Vulkan. It does not have GUI, we have text display, as you can see below. For filenames, it erge labels of 2 images using spacy, to create "OutputFileLabel_000.Ext" For whatever extension are currently configured. After generation of specified morph video then summary display, press enter to return to menu. Installer works like my other installer, to a .venv for isolation of python library versioning. The program generates ini/json, while program loads both and saves settings to json.
 
-### Scripts:
-```
-.\launcher.py (initialization/shutdown, main loop)
-.\installer.py (install requirements, download tools, create jsons)
-.\Image-Morph.bat
-.\scripts\
-.\configure.py (load/save json, load ini, global variables/constants)
-.\scripts\displays.py (displays/menus)
-.\scripts\morphing.py (morphing code)
-.\scripts\utilities.py (functions that dont fit elsewhere)
-.\VENV\ (virtual environment for python libraries installation) 
-.\data\persistent.json (program settings)
-.\data\constants.ini (detections during install, ie windows version, python version)
-.\data\* (other files downloaded such as command-line tools or whatever) 
-
-```
-
 ### Preview:
 - Main program is like...
 ```
@@ -49,6 +32,23 @@ Selection; Options = 1-3, Browse = B, Generate = G, Exit = X:
 
 ```
 
+### Scripts:
+```
+.\launcher.py (initialization/shutdown, main loop)
+.\installer.py (install requirements, download tools, create jsons)
+.\Image-Morph.bat
+.\scripts\
+.\configure.py (load/save json, load ini, global variables/constants)
+.\scripts\displays.py (displays/menus)
+.\scripts\morphing.py (morphing code)
+.\scripts\utilities.py (functions that dont fit elsewhere)
+.\VENV\ (virtual environment for python libraries installation) 
+.\data\persistent.json (program settings)
+.\data\constants.ini (detections during install, ie windows version, python version)
+.\data\* (other files downloaded such as command-line tools or whatever) 
+
+```
+
 ### Credits
 - Grok/GLM - Was used to produce this program in 1 prompt (with research added from GLM 5.3), that then took an additional fair amount of re-prompts to fix/fine tune, but I was impressed none-the-less with Groks recent advancements in 2026/08.
 - FFMpeg - Thanks for the Library, which awesomely has, downloadable CPU binary and Vulkan compile option, thats my usual preferred installation options.
@@ -59,4 +59,9 @@ The current plans are...
 1. It is correctly morphing not fading, but the quality is a bit iffy...
 - It is morphing based on facial recognition between 2 images, however, this is not great, and its somewhat random, but looks like a bad morphs done programmatically. Can this be improved?
 - For a comprehensive solution to improving morphing, we could integrate, "Huihui-Qwen3-VL-4B-Thinking-abliterated" and "Huihui-Qwen3-VL-4B-Instruct-abliterated-GGUF", in order to assess the image, then determine commonalities between images, and plot those out roughly, and then know better what is morphing where, or however it would be done best. Possibly this will result in a better morph.
-2. Currently it installs correct, but it seems to select the first Vulkan card during install. So we either need to detect/select what card to use during start of install during menus, in order to maintain consistency between instllation/compiling and the main program. Changing the GPU in the program could result in different vulkan versions? Something to think about for other projects too, in order to fool proof things. 
+2. Currently it installs correct, but it seems to select the first Vulkan card during install...
+- So we either need to detect/select what card to use during start of install during menus, in order to maintain consistency between instllation/compiling and the main program. Changing the GPU in the program could result in different vulkan versions? Something to think about for other projects too, in order to fool proof things. 
+- While this is the case people must ensure that their primary GPU has enough ram, or that they select assign a different primary GPU with enough ram.
+
+### Disclaimer
+- You the user are responsible the contents for whatever morphing movies result from the images you input into the program.
