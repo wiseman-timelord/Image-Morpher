@@ -1,5 +1,5 @@
-# Image-Morpher
-Status: Alpha
+# Image-Morph
+Status: Beta (it sort-of morphed, it definitely wasn't a fade)
 
 ### Description:
 A, Python ~3.12 and Windows ~10, program, to simply programatically morph between 2 images selected by user, into 480p/720p 30/60 FPS, while doing so on either, CPU or Vulkan. It does not have GUI, we have text display, as you can see below. For filenames, it erge labels of 2 images using spacy, to create "OutputFileLabel_000.Ext" For whatever extension are currently configured. After generation of specified morph video then summary display, press enter to return to menu. Installer works like my other installer, to a .venv for isolation of python library versioning. The program generates ini/json, while program loads both and saves settings to json.
@@ -57,3 +57,4 @@ Selection; Options = 1-3, Browse = B, Generate = G, Exit = X:
 ### Development:
 Currently it installs correct, but is fading instead of morphing...
 1. It is morphing based on facial recognition between 2 images, however, this is not great, and its somewhat random, but looks like a bad morphs done programatically, and NOT a fade. Can this be improved?
+2. Possibly we could integrate qwen 3 instuct VL 4b image reading, in order to know better how to morph things, ie coordinates that would work best? Actually find the characters or items consistent with both images, and map them out, to produce a solid morph?!
