@@ -31,6 +31,32 @@ A, Python ~3.12 and Windows ~10, program, to simply programatically morph betwee
 Selection; Options = 1-3, Browse = B, Generate = G, Exit = X:
 
 ```
+- The Configuration page...
+```
+================================================================================
+      Configure Output Options
+================================================================================
+
+
+
+
+  1. Size         [720p]   options: ['480p', '720p']
+
+  2. FPS          [30]   options: [15, 30]
+
+  3. Duration (s) [10]   options: [1, 2, 3, 4, 5]
+
+  4. Format       [mp4]   options: ['gif', 'mp4', 'avi', 'mpeg']
+  
+  5. Compression  [Regular]   options: ['Quality', 'Regular', 'Compact']
+
+
+
+
+================================================================================
+Selection; Menu Options = 1-5, Back to Main = B: 
+
+```
 
 ### Scripts:
 ```
