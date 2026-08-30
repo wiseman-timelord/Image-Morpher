@@ -58,6 +58,16 @@ Selection; Menu Options = 1-5, Back to Main = B:
 
 ```
 
+### Requirements
+There are some unusual things, but we want best compile/performance yes? Installer will tell you in first screen diagnostics if anything is out of place, some of them are optional. Its not awkward, this how to do it...
+- Windows 10 (version range t.b.a.)
+- Python 3.12 (version range t.b.a.)
+- [MSYS2](https://www.msys2.org/) - Similar to Cygwyn, but better for compiling or something. Its new to me.
+- Git (version range t.b.a.)
+- 7-Zip - For unpacking downloaded packages.
+- Vulkan Driver/Card - You should have Vulkan installed, I am using 1.4 driver with a 1.3 card.
+- MSVC - Build Tools, Cmake, MsBuild. These should be on path if it cant detect them if default location or program files.
+
 ### Scripts:
 ```
 .\launcher.py (initialization/shutdown, main loop)
