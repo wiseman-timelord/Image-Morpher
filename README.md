@@ -57,6 +57,34 @@ Selection; Options = 1-3, Browse = B, Generate = G, Exit = X:
 Selection; Menu Options = 1-5, Back to Main = B: 
 
 ```
+- Here is the diagnostics screen in the installer...
+```
+================================================================================
+    Image-Morph: System Diagnosis
+================================================================================
+General
+  [OK     ] Python             3.12.4  (C:\Program Files\Python312\python
+  [OK     ] CPU cores          24
+  [OK     ] Git                2.52.0.
+  [OK     ] CMake              3.31.6
+  [OK     ] NASM               3.02
+  [OK     ] YASM               1.3.0
+  [OK     ] 7-Zip              7z.exe
+Vulkan / compile path
+  [OK     ] MSYS2              msys64  (ucrt64)
+  [OK     ] shaderc/glslc      glslc.EXE
+  [OK     ] vulkaninfo         vulkaninfo.EXE
+  [OK     ] Vulkan runtime     vulkan-1.dll
+  [OK     ] Visual Studio      BuildTools
+  [OK     ] MSVC cl.exe        cl.exe
+  [OK     ] MSBuild            MSBuild.exe
+Detected Vulkan GPUs
+  [0] NVIDIA GeForce GTX 1060 3GB  api=1.4.312 (4211000)
+  [1] Radeon (TM) RX 470 Graphics  api=1.3.260 (4206852)
+
+================================================================================
+Press Enter to continue to install menus...
+```
 
 ### Requirements
 There are some unusual things, but we want best compile/performance yes? Installer will tell you in first screen diagnostics if anything is out of place, some of them are optional. Some of these should be on path if it cant detect them if default location or program files. Its not awkward, this how to do it...
