@@ -186,8 +186,27 @@ def get_crf():
 
 
 def get_codec():
-    """Return codec name for current format."""
-    return CODEC_MAP.get(settings.get("format", "mp4"), "libx264")
+    """
+    Return codec name for current format.
+
+    A Vulkan-compiled ffmpeg (see installer.py's install_ffmpeg_compile) is
+    built without libx264/libx265 – there's no --enable-libx264 flag and no
+    x264 package in the MSYS2 package list, on purpose, since the point of
+    that build is GPU encode instead. For mp4/avi we must therefore ask for
+    the h264_vulkan hardware encoder rather than libx264 on that install, or
+    ffmpeg has no encoder at all that understands the requested codec.
+    """
+    fmt = settings.get("format", "mp4")
+    if fmt in ("mp4", "avi") and is_vulkan_install():
+        return "h264_vulkan"
+    return CODEC_MAP.get(fmt, "libx264")
+
+
+def is_hw_vulkan_codec(codec: str) -> bool:
+    """True for ffmpeg's Vulkan hardware encoders, which take -qp/-rc_mode
+    instead of the libx264/libx265-only -crf option and need a Vulkan
+    device + hwupload, not a plain -pix_fmt convert."""
+    return codec in ("h264_vulkan", "hevc_vulkan")
 
 
 def validate_image_path(path: str) -> bool:

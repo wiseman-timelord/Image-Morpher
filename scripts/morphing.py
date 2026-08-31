@@ -13,8 +13,8 @@ import numpy as np
 from scipy.spatial import Delaunay
 
 from scripts.configure import (
-    settings, get_output_resolution, get_crf, get_codec,
-    TEMP_DIR, OUTPUT_DIR, DLIB_MODEL
+    settings, get_output_resolution, get_crf, get_codec, is_hw_vulkan_codec,
+    get_const, TEMP_DIR, OUTPUT_DIR, DLIB_MODEL
 )
 from scripts.utilities import (
     get_ram_stats, get_folder_size_gb, generate_output_filename,
@@ -246,6 +246,23 @@ def encode_with_ffmpeg(frame_pattern: str, output_path: str, fps: int, fmt: str)
     elif fmt == "mpeg":
         cmd = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
                "-c:v", "mpeg4", "-q:v", str(max(2, crf // 4)),
+               "-r", str(fps), output_path]
+    elif is_hw_vulkan_codec(codec):
+        # h264_vulkan / hevc_vulkan are hardware encoders: they have no
+        # -crf option at all (that's a libx264/libx265-only private option,
+        # which is why the old command failed with "Unrecognized option
+        # 'crf'" on a Vulkan-compiled ffmpeg). They take an explicit
+        # quantizer via -qp plus -rc_mode cqp, and frames have to be
+        # uploaded to the selected Vulkan device rather than just given a
+        # -pix_fmt. gpu_index matches the GPU chosen in the installer's
+        # multi-GPU selection menu (constants.ini [vulkan] selected_index).
+        gpu_index = get_const("vulkan", "selected_index", "0")
+        cmd = [ffmpeg, "-y",
+               "-init_hw_device", f"vulkan=vkdev:{gpu_index}",
+               "-filter_hw_device", "vkdev",
+               "-framerate", str(fps), "-i", frame_pattern,
+               "-vf", "format=nv12,hwupload",
+               "-c:v", codec, "-qp", str(crf), "-rc_mode", "cqp",
                "-r", str(fps), output_path]
     else:
         cmd = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
