@@ -16,6 +16,8 @@ import time
 import argparse
 import platform
 import re
+import threading
+import queue
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -574,6 +576,15 @@ def install_ffmpeg_prebuilt(force: bool = False) -> str:
 # FFmpeg compile path (guided)
 # ---------------------------------------------------------------------------
 
+def _tail(path: Path, n: int = 40) -> str:
+    """Return the last n lines of a text file (for printing inline on failure)."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-n:]) if lines else "(log is empty)"
+    except Exception as e:
+        return f"(could not read {path}: {e})"
+
+
 def _posix_path(p: Path) -> str:
     """Convert a Windows path to the MSYS2/posix form bash expects (C:\\x -> /c/x)."""
     s = str(p).replace("\\", "/")
@@ -588,25 +599,62 @@ def _run_msys_bash(bash_exe: Path, subsystem: str, script: str, log_path: Path, 
     headless bash.exe -lc invocation (NOT the msys2.exe interactive launcher --
     that one just opens a terminal window and takes no useful CLI args, which
     is why running "msys2 --help" from cmd does nothing visible).
-    Combined stdout/stderr is appended to log_path so failures are diagnosable
-    without having to rerun a 30-90 minute build. Returns True on exit code 0.
+    Output streams live to the console AS IT HAPPENS (line by line) and is
+    also appended to log_path, so a 30-90 minute build is watchable in real
+    time instead of only visible after the fact. Returns True on exit code 0.
     """
     env = os.environ.copy()
     env["MSYSTEM"] = subsystem.upper()
     env["CHERE_INVOKING"] = "1"
     log_path.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"  $ {script}")
     try:
         with open(log_path, "a", encoding="utf-8", errors="replace") as logf:
             logf.write(f"\n$ {script}\n")
             logf.flush()
-            proc = subprocess.run([str(bash_exe), "-lc", script], env=env,
-                                  stdout=logf, stderr=subprocess.STDOUT, timeout=timeout)
+            proc = subprocess.Popen(
+                [str(bash_exe), "-lc", script], env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, bufsize=1, encoding="utf-8", errors="replace",
+            )
+
+            # Reading proc.stdout directly would block the timeout check
+            # whenever the build goes quiet, so a background thread feeds
+            # lines into a queue that the main loop can poll against time.
+            q = queue.Queue()
+
+            def _reader():
+                for line in iter(proc.stdout.readline, ""):
+                    q.put(line)
+                q.put(None)
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+
+            start = time.time()
+            while True:
+                try:
+                    line = q.get(timeout=1.0)
+                except queue.Empty:
+                    if time.time() - start > timeout:
+                        proc.kill()
+                        msg = f"!!! TIMED OUT after {timeout}s"
+                        print(f"    {msg}")
+                        logf.write(f"\n{msg}\n")
+                        return False
+                    continue
+                if line is None:
+                    break
+                line = line.rstrip("\n")
+                print(f"    {line}")
+                logf.write(line + "\n")
+                logf.flush()
+
+            proc.wait()
         return proc.returncode == 0
-    except subprocess.TimeoutExpired:
-        with open(log_path, "a", encoding="utf-8") as logf:
-            logf.write(f"\n!!! TIMED OUT after {timeout}s\n")
-        return False
     except Exception as e:
+        print(f"    !!! EXCEPTION: {e}")
         with open(log_path, "a", encoding="utf-8") as logf:
             logf.write(f"\n!!! EXCEPTION: {e}\n")
         return False
@@ -621,13 +669,30 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     # Record recommended configure flags
     flags = ["--enable-gpl", "--enable-version3", "--enable-runtime-cpudetect",
              "--enable-x86asm", "--disable-debug", "--enable-static",
-             "--disable-shared"]
+             "--disable-shared",
+             # --enable-static/--disable-shared above only govern FFmpeg's
+             # OWN libraries (libavcodec etc.). MSYS2/MinGW still links
+             # several small external deps (bzip2, iconv, lzma, libgcc's
+             # exception-handling runtime, ...) dynamically by default,
+             # which is why a built ffmpeg.exe runs fine inside the MSYS2
+             # shell but fails elsewhere with "DLL not found". These two
+             # flags tell the linker/pkg-config to prefer static archives
+             # for those deps where MSYS2 actually ships one; whatever
+             # still ends up dynamic gets bundled alongside ffmpeg.exe
+             # after the build (see the DLL-bundling step below).
+             "--extra-ldflags=-static", "--pkg-config-flags=--static"]
     if cpu.get("avx2"):
-        flags += ["--enable-avx2", "--enable-fma", "--enable-f16c"]
+        flags += ["--enable-avx2", "--enable-fma3"]
     elif cpu.get("avx"):
         flags += ["--enable-avx"]
     if vulkan.get("present"):
-        flags += ["--enable-vulkan", "--enable-libshaderc"]
+        flags += ["--enable-vulkan"]
+        # glslc/shaderc (already installed via MSYS2, confirmed on PATH by
+        # the diagnosis screen) is a build-time tool FFmpeg's own build
+        # scripts shell out to for compiling embedded Vulkan filter shaders
+        # to SPIR-V -- it's auto-detected via PATH, not a configure flag.
+        # (There is no "--enable-libshaderc" option; configure rejects it
+        # as unknown, same as the earlier --enable-fma issue.)
         # Prefer 1.3 feature set even if driver reports 1.4
         print("  Vulkan detected – enabling Vulkan backend (targeting 1.3 features).")
 
@@ -671,10 +736,18 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         f"{pkg_prefix}-vulkan-headers", f"{pkg_prefix}-vulkan-loader",
         f"{pkg_prefix}-shaderc",
     ]
+    print("  Syncing MSYS2 package database...")
+    # Best-effort: a fresh/long-unused MSYS2 install commonly has a stale
+    # database, which can silently resolve to old vulkan-headers/shaderc
+    # versions below what this FFmpeg tag requires. This alone won't fully
+    # fix a truly out-of-date install (that needs the manual pacman -Syu
+    # restart cycle documented at msys2.org), but it catches the common case.
+    _run_msys_bash(msys_bash, subsystem, "pacman -Sy --noconfirm", log_path, timeout=300)
+
     print("  Installing/verifying MSYS2 build packages (this can take a while)...")
     pac_script = "pacman -S --needed --noconfirm " + " ".join(packages)
     if not _run_msys_bash(msys_bash, subsystem, pac_script, log_path, timeout=1800):
-        print(f"  Package installation FAILED. See log: {log_path}")
+        print("  Package installation FAILED (see output above).")
         return ""
     print("  Build packages OK.")
 
@@ -690,7 +763,7 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
             f"https://github.com/FFmpeg/FFmpeg.git ffmpeg-src"
         )
         if not _run_msys_bash(msys_bash, subsystem, clone_script, log_path, timeout=900):
-            print(f"  Source download FAILED. See log: {log_path}")
+            print("  Source download FAILED (see output above).")
             return ""
     else:
         print("  Existing FFmpeg source found, reusing.")
@@ -698,20 +771,60 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     print("  Configuring (validates flags before the long build step)...")
     configure_script = f"cd '{posix_src}' && ./configure " + " ".join(flags)
     if not _run_msys_bash(msys_bash, subsystem, configure_script, log_path, timeout=600):
-        print("  configure FAILED - this system cannot produce this exact build.")
-        print(f"  See log: {log_path}")
+        print("  configure FAILED - this system cannot produce this exact build (see output above).")
+
+        # FFmpeg's configure writes its own detailed reasoning to a file that
+        # is NOT part of the console output above -- the terminal only shows
+        # the short "ERROR: ..." summary, while the real cause (which header
+        # or lib check failed and why) lives here.
+        ff_config_log = src_dir / "ffbuild" / "config.log"
+        if not ff_config_log.is_file():
+            ff_config_log = src_dir / "config.log"
+        if ff_config_log.is_file():
+            print(f"\n  FFmpeg's own config.log (extra detail, not shown above):")
+            print("  " + "\n  ".join(_tail(ff_config_log, 25).splitlines()))
+
+        combined = _tail(log_path, 200).lower()
+        if ff_config_log.is_file():
+            combined += "\n" + _tail(ff_config_log, 200).lower()
+        hints = []
+        if "vulkan" in combined and any(k in combined for k in ("not found", "too old", "requires", "no package")):
+            hints.append("Vulkan headers/loader may be missing, or older than this FFmpeg tag requires.")
+        if "shaderc" in combined and any(k in combined for k in ("not found", "too old", "requires", "no package")):
+            hints.append("libshaderc may be missing, or its version doesn't match what this FFmpeg tag expects.")
+        if hints:
+            print("\n  Possible cause(s):")
+            for h in hints:
+                print(f"    - {h}")
         return ""
 
     print(f"  Building with make -j{threads}  (this is the long step)...")
     make_script = f"cd '{posix_src}' && make -j{threads}"
     if not _run_msys_bash(msys_bash, subsystem, make_script, log_path, timeout=7200):
-        print(f"  make FAILED - build did not complete. See log: {log_path}")
+        print("  make FAILED - build did not complete (see output above).")
         return ""
 
     built_exe = src_dir / "ffmpeg.exe"
     if not built_exe.is_file():
         print(f"  Build finished but ffmpeg.exe was not produced. See log: {log_path}")
         return ""
+
+    # Bundle runtime DLL dependencies BEFORE verifying/using the binary --
+    # MinGW/MSYS2 builds commonly stay linked against a handful of small
+    # external DLLs (bzip2, iconv, lzma, the SEH exception-handling runtime,
+    # ...) even with --enable-static, since MSYS2 doesn't ship a true static
+    # archive for every package. Running ffmpeg.exe as-is (including our own
+    # verification call right below) would otherwise hit Windows' "DLL not
+    # found" popups. ldd tells us exactly which DLLs are actually needed and
+    # where MSYS2 resolves them, so we copy just those (skipping anything
+    # already provided by Windows itself) next to the binary.
+    print("  Checking runtime DLL dependencies (ldd)...")
+    posix_exe = _posix_path(built_exe)
+    bundle_script = (
+        f"for f in $(ldd '{posix_exe}' | awk '{{print $3}}' | grep -vi '^/c/windows' | grep -v '^$'); do "
+        f"cp -uv \"$f\" '{posix_src}/' 2>/dev/null || true; done"
+    )
+    _run_msys_bash(msys_bash, subsystem, bundle_script, log_path, timeout=60)
 
     # A binary that builds fine but silently lacks --enable-vulkan is worse
     # than no binary at all: it *looks* installed while quietly running
@@ -736,6 +849,11 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     (ffdir / "bin").mkdir(parents=True, exist_ok=True)
     dest = ffdir / "bin" / "ffmpeg.exe"
     shutil.copy2(built_exe, dest)
+    bundled = [dll.name for dll in src_dir.glob("*.dll")]
+    for dll in src_dir.glob("*.dll"):
+        shutil.copy2(dll, ffdir / "bin" / dll.name)
+    if bundled:
+        print(f"  Bundled {len(bundled)} runtime DLL(s) alongside ffmpeg.exe: {', '.join(bundled)}")
     print(f"  FFmpeg (compiled) ready: {dest}")
     return str(dest)
 
@@ -1372,7 +1490,7 @@ def show_ffmpeg_options_menu() -> str:
         print()
         print("      1. Download for CPU")
         print()
-        print("      2. Compile for Vulkan  (20-90+ min, fails hard - no auto-fallback)")
+        print("      2. Compile for Vulkan")
         print()
         print()
         print()
