@@ -72,7 +72,7 @@ General
   [OK     ] 7-Zip              7z.exe
 Vulkan / compile path
   [OK     ] MSYS2              msys64  (ucrt64)
-  [OK     ] shaderc/glslc      glslc.EXE
+  [OK     ] shaderc/glslc      glslc.exe
   [OK     ] vulkaninfo         vulkaninfo.EXE
   [OK     ] Vulkan runtime     vulkan-1.dll
   [OK     ] Visual Studio      BuildTools
