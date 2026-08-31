@@ -95,6 +95,7 @@ There are some unusual things, but we want best compile/performance yes? Install
 - 7-Zip - For unpacking downloaded packages.
 - Vulkan Driver/Card - You should have Vulkan installed, I am using 1.4 driver with a 1.3 card.
 - MSVC - Build Tools, Cmake, MsBuild. 
+- [FFMPEG](https://www.gyan.dev/ffmpeg/builds/) - The essentials build, ensure bin folder is on path.
 
 ### Notation
 - During installation and if compiling, use Task Manager to check for activity of threads, and if there is still high activity, then it will still be compiling, most likely.
