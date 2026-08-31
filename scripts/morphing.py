@@ -221,6 +221,53 @@ def generate_morph_frame(img1, img2, pts1, pts2, tri, alpha) -> np.ndarray:
     return np.clip(morph, 0, 255).astype(np.uint8)
 
 
+def _ffmpeg_has_encoder(ffmpeg: str, name: str) -> bool:
+    """True if `ffmpeg -encoders` lists the given encoder name as a token."""
+    rc, out, err = run_cmd([ffmpeg, "-hide_banner", "-encoders"], timeout=30)
+    blob = (out or "") + "\n" + (err or "")
+    # Lines look like:  V..... libx264              libx264 H.264 / AVC ...
+    for line in blob.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == name:
+            return True
+    return False
+
+
+def _thread_count() -> str:
+    return get_const("cpu", "default_threads", "4") or "4"
+
+
+def _software_encode_cmd(ffmpeg: str, frame_pattern: str, output_path: str,
+                         fps: int, crf: int, codec: str = "libx264") -> list:
+    threads = _thread_count()
+    if codec == "libx264":
+        return [ffmpeg, "-y", "-threads", threads,
+                "-framerate", str(fps), "-i", frame_pattern,
+                "-c:v", "libx264", "-crf", str(crf), "-pix_fmt", "yuv420p",
+                "-r", str(fps), output_path]
+    # Built-in mpeg4 (always present with --enable-gpl); uses -q:v not -crf.
+    return [ffmpeg, "-y", "-threads", threads,
+            "-framerate", str(fps), "-i", frame_pattern,
+            "-c:v", "mpeg4", "-q:v", str(max(2, crf // 4)),
+            "-r", str(fps), output_path]
+
+
+def _vulkan_encode_cmd(ffmpeg: str, frame_pattern: str, output_path: str,
+                       fps: int, crf: int, codec: str) -> list:
+    # h264_vulkan / hevc_vulkan take -qp + -rc_mode (not -crf). Frames must
+    # be uploaded to the selected Vulkan device. gpu_index matches the GPU
+    # chosen at install time (constants.ini [vulkan] selected_index).
+    gpu_index = get_const("vulkan", "selected_index", "0")
+    threads = _thread_count()
+    return [ffmpeg, "-y", "-threads", threads,
+            "-init_hw_device", f"vulkan=vkdev:{gpu_index}",
+            "-filter_hw_device", "vkdev",
+            "-framerate", str(fps), "-i", frame_pattern,
+            "-vf", "format=nv12,hwupload",
+            "-c:v", codec, "-qp", str(crf), "-rc_mode", "cqp",
+            "-r", str(fps), output_path]
+
+
 def encode_with_ffmpeg(frame_pattern: str, output_path: str, fps: int, fmt: str) -> bool:
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
@@ -229,46 +276,62 @@ def encode_with_ffmpeg(frame_pattern: str, output_path: str, fps: int, fmt: str)
 
     crf = get_crf()
     codec = get_codec()
+    threads = _thread_count()
 
     if fmt == "gif":
         palette = str(TEMP_DIR / "palette.png")
-        cmd1 = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
-                "-vf", "palettegen=stats_mode=diff", palette]
+        cmd1 = [ffmpeg, "-y", "-threads", threads, "-framerate", str(fps),
+                "-i", frame_pattern, "-vf", "palettegen=stats_mode=diff", palette]
         rc, _, _ = run_cmd(cmd1)
         if rc == 0:
-            cmd = [ffmpeg, "-y", "-framerate", str(fps),
+            cmd = [ffmpeg, "-y", "-threads", threads, "-framerate", str(fps),
                    "-i", frame_pattern, "-i", palette,
                    "-lavfi", "paletteuse=dither=bayer:bayer_scale=5",
                    "-loop", "0", output_path]
         else:
-            cmd = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
-                   "-loop", "0", output_path]
-    elif fmt == "mpeg":
-        cmd = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
-               "-c:v", "mpeg4", "-q:v", str(max(2, crf // 4)),
-               "-r", str(fps), output_path]
-    elif is_hw_vulkan_codec(codec):
-        # h264_vulkan / hevc_vulkan are hardware encoders: they have no
-        # -crf option at all (that's a libx264/libx265-only private option,
-        # which is why the old command failed with "Unrecognized option
-        # 'crf'" on a Vulkan-compiled ffmpeg). They take an explicit
-        # quantizer via -qp plus -rc_mode cqp, and frames have to be
-        # uploaded to the selected Vulkan device rather than just given a
-        # -pix_fmt. gpu_index matches the GPU chosen in the installer's
-        # multi-GPU selection menu (constants.ini [vulkan] selected_index).
-        gpu_index = get_const("vulkan", "selected_index", "0")
-        cmd = [ffmpeg, "-y",
-               "-init_hw_device", f"vulkan=vkdev:{gpu_index}",
-               "-filter_hw_device", "vkdev",
-               "-framerate", str(fps), "-i", frame_pattern,
-               "-vf", "format=nv12,hwupload",
-               "-c:v", codec, "-qp", str(crf), "-rc_mode", "cqp",
-               "-r", str(fps), output_path]
-    else:
-        cmd = [ffmpeg, "-y", "-framerate", str(fps), "-i", frame_pattern,
-               "-c:v", codec, "-crf", str(crf), "-pix_fmt", "yuv420p",
-               "-r", str(fps), output_path]
+            cmd = [ffmpeg, "-y", "-threads", threads, "-framerate", str(fps),
+                   "-i", frame_pattern, "-loop", "0", output_path]
+        rc, _, err = run_cmd(cmd, timeout=900)
+        if rc != 0:
+            show_error(f"FFmpeg encoding failed:\n{(err or '')[-800:]}")
+            return False
+        return True
 
+    if fmt == "mpeg":
+        cmd = _software_encode_cmd(ffmpeg, frame_pattern, output_path, fps, crf, "mpeg4")
+        rc, _, err = run_cmd(cmd, timeout=900)
+        if rc != 0:
+            show_error(f"FFmpeg encoding failed:\n{(err or '')[-800:]}")
+            return False
+        return True
+
+    def _try(cmd, label: str) -> bool:
+        rc, _, err = run_cmd(cmd, timeout=900)
+        if rc == 0:
+            return True
+        return False
+
+    if is_hw_vulkan_codec(codec):
+        cmd = _vulkan_encode_cmd(ffmpeg, frame_pattern, output_path, fps, crf, codec)
+        if _try(cmd, "h264_vulkan"):
+            return True
+        print("  h264_vulkan not usable on this GPU/driver.")
+
+    # Software path: prefer libx264 when the binary was built with it;
+    # otherwise use built-in mpeg4 (no -crf). Avoids "Unrecognized option crf"
+    # on Vulkan-only compiles that lack --enable-libx264.
+    has_x264 = _ffmpeg_has_encoder(ffmpeg, "libx264")
+    if has_x264:
+        print("  Encoding with libx264...")
+        cmd = _software_encode_cmd(ffmpeg, frame_pattern, output_path, fps, crf, "libx264")
+        rc, _, err = run_cmd(cmd, timeout=900)
+        if rc == 0:
+            return True
+        show_error(f"FFmpeg encoding failed:\n{(err or '')[-800:]}")
+        return False
+
+    print("  libx264 not in this FFmpeg build – encoding with mpeg4...")
+    cmd = _software_encode_cmd(ffmpeg, frame_pattern, output_path, fps, crf, "mpeg4")
     rc, _, err = run_cmd(cmd, timeout=900)
     if rc != 0:
         show_error(f"FFmpeg encoding failed:\n{(err or '')[-800:]}")
@@ -336,10 +399,18 @@ def run_morph() -> bool:
     if success and Path(out_path).is_file():
         final_size = Path(out_path).stat().st_size / (1024 * 1024)
         settings["last_output"] = out_path
+        # Clear configured image paths after a successful run so the main
+        # menu shows "(not set)" again, but keep last_image_dir so the next
+        # path entry still prefills the previous folder.
+        settings["image1"] = ""
+        settings["image2"] = ""
         from scripts.configure import save_settings
         save_settings()
         show_summary(out_path, elapsed, total_frames, final_size)
         return True
 
-    show_error("Encoding finished but output file was not created.")
+    # encode_with_ffmpeg already showed its own error on failure; only
+    # report here when encode claimed success but the file is missing.
+    if success:
+        show_error("Encoding finished but output file was not created.")
     return False

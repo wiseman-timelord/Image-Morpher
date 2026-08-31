@@ -42,9 +42,34 @@ FFMPEG_SRC = "https://github.com/FFmpeg/FFmpeg/archive/refs/tags/n9.0.1.zip"
 FFMPEG_SRC_TAG = "n9.0.1"  # git tag used for the automated compile path
 YASM_URL = "https://www.tortall.net/projects/yasm/releases/yasm-1.3.0-win64.exe"
 DLIB_MODEL_URL = "http://dlib.net/files/shape_predictor_68_face_landmarks.dat.bz2"
-SPACY_MODEL = "en_core_web_sm"
+SPACY_MODEL = "en_core_web_sm"  # import / spacy.load name
+# Models are NOT published on the default PyPI index as en-core-web-sm;
+# they live as release assets on explosion/spacy-models. Pin the exact
+# wheel that matches spacy 3.8.x (compatibility: >=3.8.0,<3.9.0).
+SPACY_MODEL_WHL = (
+    "https://github.com/explosion/spacy-models/releases/download/"
+    "en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl"
+)
 
-REQUIRED_PACKAGES = ["opencv-python", "numpy", "scipy", "psutil", "spacy"]
+# Pinned versions from a known-good clean install (Aug 2026). Exact pins
+# prevent silent drift when PyPI pushes newer wheels that change APIs.
+PIP_PACKAGES = {
+    "pip": "26.2.1",
+    "wheel": "0.48.0",
+    "setuptools": "84.0.0",
+    "packaging": "26.3",
+}
+REQUIRED_PACKAGES = [
+    "opencv-python==5.0.0.93",
+    "numpy==2.5.2",
+    "scipy==1.18.1",
+    "psutil==7.2.2",
+    "spacy==3.8.16",
+]
+OPTIONAL_PACKAGES = [
+    "py-cpuinfo==9.0.0",
+    "dlib==20.0.1",
+]
 
 
 def run(cmd, cwd=None, check=True, capture=False):
@@ -361,12 +386,19 @@ def download_with_retries(url: str, dest: Path, desc: str, max_attempts: int = 6
 # Package / model helpers
 # ---------------------------------------------------------------------------
 
+def _pkg_base(name: str) -> str:
+    """Strip ==version / >=version pins so we can map to import names."""
+    return re.split(r"[<=>!~]", name, maxsplit=1)[0].strip()
+
+
 def package_installed(name: str) -> bool:
     if not venv_exists():
         return False
+    base = _pkg_base(name)
     import_map = {"opencv-python": "cv2", "numpy": "numpy", "scipy": "scipy",
-                  "psutil": "psutil", "spacy": "spacy", "dlib": "dlib"}
-    mod = import_map.get(name, name)
+                  "psutil": "psutil", "spacy": "spacy", "dlib": "dlib",
+                  "py-cpuinfo": "cpuinfo"}
+    mod = import_map.get(base, base)
     try:
         r = subprocess.run([venv_python(), "-c", f"import {mod}"],
                            capture_output=True, text=True)
@@ -421,18 +453,27 @@ def install_packages(force: bool = False):
     if not venv_exists():
         print("  ERROR: VENV missing.")
         return
-    print("  Upgrading pip / wheel / setuptools...")
-    run([venv_python(), "-m", "pip", "install", "--upgrade", "pip", "wheel", "setuptools"])
 
-    # Optional helper for better CPU detection
+    # Pin the packaging toolchain itself so later installs are reproducible.
+    print("  Upgrading pip / wheel / setuptools (pinned)...")
+    tool_specs = [
+        f"pip=={PIP_PACKAGES['pip']}",
+        f"wheel=={PIP_PACKAGES['wheel']}",
+        f"setuptools=={PIP_PACKAGES['setuptools']}",
+        f"packaging=={PIP_PACKAGES['packaging']}",
+    ]
+    run([venv_python(), "-m", "pip", "install", "--upgrade", *tool_specs])
+
+    # Optional helper for better CPU detection (pinned).
+    cpuinfo_spec = next((p for p in OPTIONAL_PACKAGES if p.startswith("py-cpuinfo")), "py-cpuinfo")
     try:
-        run([venv_python(), "-m", "pip", "install", "py-cpuinfo"], check=False)
+        run([venv_python(), "-m", "pip", "install", cpuinfo_spec], check=False)
     except Exception:
         pass
 
     for pkg in REQUIRED_PACKAGES:
         if package_installed(pkg) and not force:
-            print(f"  {pkg}: already installed")
+            print(f"  {_pkg_base(pkg)}: already installed")
             continue
         print(f"  Installing {pkg}...")
         try:
@@ -440,23 +481,29 @@ def install_packages(force: bool = False):
         except subprocess.CalledProcessError:
             print(f"  WARNING: failed to install {pkg}")
 
+    dlib_spec = next((p for p in OPTIONAL_PACKAGES if p.startswith("dlib")), "dlib")
     if package_installed("dlib") and not force:
         print("  dlib: already installed")
     else:
-        print("  Attempting dlib (optional)...")
+        print(f"  Attempting dlib (optional, pinned {dlib_spec})...")
         try:
-            run([venv_python(), "-m", "pip", "install", "dlib"], check=False)
+            run([venv_python(), "-m", "pip", "install", dlib_spec], check=False)
         except Exception:
             print("  dlib skipped.")
 
     if spacy_model_present() and not force:
         print(f"  spaCy model '{SPACY_MODEL}': present")
     else:
-        print(f"  Downloading spaCy model {SPACY_MODEL}...")
+        print(f"  Installing spaCy model en_core_web_sm-3.8.0 (pinned wheel)...")
         try:
-            run([venv_python(), "-m", "spacy", "download", SPACY_MODEL], check=False)
+            # Single path only: pinned GitHub release wheel. Models are not on
+            # the default PyPI index, so pip install en-core-web-sm==… fails
+            # with "from versions: none". No alternate download command.
+            run([venv_python(), "-m", "pip", "install", SPACY_MODEL_WHL], check=False)
+            if not spacy_model_present():
+                print("  spaCy model wheel not available – simple label merge will be used.")
         except Exception:
-            print("  spaCy model failed – simple label fallback will be used.")
+            print("  spaCy model install failed – simple label merge will be used.")
 
 
 # ---------------------------------------------------------------------------
@@ -613,8 +660,12 @@ def _run_msys_bash(bash_exe: Path, subsystem: str, script: str, log_path: Path, 
         with open(log_path, "a", encoding="utf-8", errors="replace") as logf:
             logf.write(f"\n$ {script}\n")
             logf.flush()
+            # stdin=DEVNULL is critical: if the real console stays attached as
+            # stdin, pacman still prints "Proceed with installation? [Y/n]"
+            # and can block waiting for a keypress even with --noconfirm.
             proc = subprocess.Popen(
                 [str(bash_exe), "-lc", script], env=env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 text=True, bufsize=1, encoding="utf-8", errors="replace",
             )
@@ -685,6 +736,12 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         flags += ["--enable-avx2", "--enable-fma3"]
     elif cpu.get("avx"):
         flags += ["--enable-avx"]
+    # Always enable libx264 so the same binary can software-encode when the
+    # selected GPU lacks Vulkan Video encode (common on older cards such as
+    # RX 470 / GTX 1060, which expose Vulkan for compute/display but not
+    # VK_KHR_video_encode_h264). Vulkan remains enabled for GPUs that do
+    # support hardware encode.
+    flags += ["--enable-libx264"]
     if vulkan.get("present"):
         flags += ["--enable-vulkan"]
         # glslc/shaderc (already installed via MSYS2, confirmed on PATH by
@@ -693,8 +750,9 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         # to SPIR-V -- it's auto-detected via PATH, not a configure flag.
         # (There is no "--enable-libshaderc" option; configure rejects it
         # as unknown, same as the earlier --enable-fma issue.)
-        # Prefer 1.3 feature set even if driver reports 1.4
-        print("  Vulkan detected – enabling Vulkan backend (targeting 1.3 features).")
+        print("  Vulkan detected – enabling Vulkan backend + libx264 software fallback.")
+    else:
+        print("  No Vulkan – enabling libx264 software encode.")
 
     print("  Configure line for your machine:")
     print()
@@ -714,7 +772,7 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
         print("    2. In MSYS2 UCRT64 shell:")
         print("       pacman -S --needed base-devel mingw-w64-ucrt-x86_64-toolchain \\")
         print("                         mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-vulkan-devel \\")
-        print("                         mingw-w64-ucrt-x86_64-shaderc git")
+        print("                         mingw-w64-ucrt-x86_64-shaderc mingw-w64-ucrt-x86_64-x264 git")
         print("    3. git clone --branch " + FFMPEG_SRC_TAG + " --depth 1 https://github.com/FFmpeg/FFmpeg.git")
         print("    4. Run the configure line above, then make -jN")
         print("  After building, copy ffmpeg.exe into data\\ffmpeg\\bin\\")
@@ -730,25 +788,64 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
     log_path.unlink(missing_ok=True)
 
     pkg_prefix = "mingw-w64-ucrt-x86_64" if subsystem == "ucrt64" else "mingw-w64-x86_64"
-    packages = [
+    print("  Syncing MSYS2 package database...")
+    # Always non-interactive. --disable-download-timeout avoids the common
+    # "Operation too slow" mirror abort on large toolchain deps.
+    _run_msys_bash(
+        msys_bash, subsystem,
+        "pacman -Sy --noconfirm --noprogressbar --disable-download-timeout",
+        log_path, timeout=300,
+    )
+
+    # Install in batches so a flaky mirror on one optional package does not
+    # kill the whole toolchain install. Core first, then Vulkan, then x264.
+    core_pkgs = [
         "base-devel", "git", "diffutils", "make", "pkgconf",
         f"{pkg_prefix}-toolchain", f"{pkg_prefix}-nasm",
+    ]
+    vulkan_pkgs = [
         f"{pkg_prefix}-vulkan-headers", f"{pkg_prefix}-vulkan-loader",
         f"{pkg_prefix}-shaderc",
     ]
-    print("  Syncing MSYS2 package database...")
-    # Best-effort: a fresh/long-unused MSYS2 install commonly has a stale
-    # database, which can silently resolve to old vulkan-headers/shaderc
-    # versions below what this FFmpeg tag requires. This alone won't fully
-    # fix a truly out-of-date install (that needs the manual pacman -Syu
-    # restart cycle documented at msys2.org), but it catches the common case.
-    _run_msys_bash(msys_bash, subsystem, "pacman -Sy --noconfirm", log_path, timeout=300)
+    x264_pkgs = [f"{pkg_prefix}-x264"]
 
-    print("  Installing/verifying MSYS2 build packages (this can take a while)...")
-    pac_script = "pacman -S --needed --noconfirm " + " ".join(packages)
-    if not _run_msys_bash(msys_bash, subsystem, pac_script, log_path, timeout=1800):
-        print("  Package installation FAILED (see output above).")
+    def _pac_install(label: str, pkgs: list, required: bool) -> bool:
+        print(f"  Installing MSYS2 packages ({label})...")
+        # --noconfirm + closed stdin (see _run_msys_bash) must be enough.
+        # `yes` is a belt-and-suspenders feed if any prompt still appears.
+        # Flag order matches MSYS2 CI: --noconfirm before -S package list.
+        script = (
+            "yes 2>/dev/null | pacman --noconfirm --needed --noprogressbar "
+            "--disable-download-timeout -S " + " ".join(pkgs)
+        )
+        ok = False
+        for attempt in range(1, 4):
+            if _run_msys_bash(msys_bash, subsystem, script, log_path, timeout=1800):
+                ok = True
+                break
+            print(f"  Package batch '{label}' failed (attempt {attempt}/3).")
+            if attempt < 3:
+                print("  Retrying after short pause (mirror may be slow)...")
+                time.sleep(5 * attempt)
+                _run_msys_bash(
+                    msys_bash, subsystem,
+                    "pacman -Sy --noconfirm --noprogressbar --disable-download-timeout",
+                    log_path, timeout=300,
+                )
+        if not ok and required:
+            print(f"  Required package batch '{label}' FAILED (see output above).")
+            return False
+        if not ok:
+            print(f"  Optional package batch '{label}' unavailable – continuing.")
+        return True
+
+    if not _pac_install("core toolchain", core_pkgs, required=True):
         return ""
+    if vulkan.get("present"):
+        if not _pac_install("Vulkan", vulkan_pkgs, required=True):
+            return ""
+    if not _pac_install("x264", x264_pkgs, required=False):
+        pass  # optional; software encode can use mpeg4
     print("  Build packages OK.")
 
     src_dir = compile_root / "ffmpeg-src"
@@ -844,6 +941,12 @@ def install_ffmpeg_compile(cpu: dict, vulkan: dict) -> str:
             print(f"  See log: {log_path}")
             return ""
         print("  Verified: Vulkan support confirmed in build config.")
+        if "--enable-libx264" not in buildconf:
+            print("  WARNING: libx264 is NOT in this build – software encode")
+            print("  will use mpeg4 instead of H.264 when Vulkan Video is unavailable.")
+            print("  Ensure the MSYS2 x264 package installed cleanly, then rebuild.")
+        else:
+            print("  Verified: libx264 software encoder confirmed in build config.")
 
     ffdir = DATA / "ffmpeg"
     (ffdir / "bin").mkdir(parents=True, exist_ok=True)
@@ -930,7 +1033,17 @@ def write_constants(cpu: dict, vulkan: dict, ffmpeg_path: str, install_type: str
     config["paths"]["output_dir"] = "output"
     config["paths"]["temp_dir"] = "temp"
 
-    config["install"]["type"] = install_type  # prebuilt | compiled | mixed | none
+    # install_type comes from apply_ffmpeg_choice:
+    #   "prebuilt" | "compile_vulkan" | "compile_cpu" | "none"
+    config["install"]["type"] = install_type
+    # Always rewrite path mode so a previous compile_vulkan install cannot
+    # leave ffmpeg_path_mode=vulkan behind after the user switches back to
+    # prebuilt (that was causing h264_vulkan to be requested on a CPU-only
+    # essentials binary, which then failed with "Function not implemented").
+    if install_type == "compile_vulkan":
+        config["install"]["ffmpeg_path_mode"] = "vulkan"
+    else:
+        config["install"]["ffmpeg_path_mode"] = "cpu"
     config["install"]["date"] = time.strftime("%Y-%m-%d %H:%M")
 
     with open(ini, "w", encoding="utf-8") as f:
@@ -992,7 +1105,8 @@ def print_status(cpu=None, vulkan=None):
     print("=" * 70)
     print(f"  VENV             : {'OK' if venv_exists() else 'MISSING'}")
     for pkg in REQUIRED_PACKAGES + ["dlib"]:
-        print(f"  {pkg:<18}: {'OK' if package_installed(pkg) else 'MISSING'}")
+        base = _pkg_base(pkg)
+        print(f"  {base:<18}: {'OK' if package_installed(pkg) else 'MISSING'}")
     print(f"  spaCy model      : {'OK' if spacy_model_present() else 'MISSING'}")
     ff = ffmpeg_present()
     print(f"  FFmpeg           : {'OK  ' + ff if ff else 'MISSING'}")
@@ -1429,7 +1543,7 @@ def show_system_diagnosis(diag: dict, vulkan: dict):
 
 
 # Globals – set by the opening menus before any work begins
-INSTALL_MODE = None    # "clean" | "check"
+INSTALL_MODE = None    # "clean" | "check" | "ffmpeg_only" | "constants_only"
 FFMPEG_MODE = None     # "prebuilt" | "compile"
 SELECTED_GPU_INDEX = 0 # index into vulkan device_list
 
@@ -1439,7 +1553,7 @@ def clear_screen():
 
 
 def show_install_method_menu() -> str:
-    """Returns 'clean' or 'check'. Exits process on X."""
+    """Returns install mode key. Exits process on X."""
     while True:
         clear_screen()
         print("=" * 80)
@@ -1447,26 +1561,26 @@ def show_install_method_menu() -> str:
         print("=" * 80)
         print()
         print()
+        print("      1. Clean/Purge Install All")
         print()
+        print("      2. Check/Reinstall All")
         print()
+        print("      3. Re-Install Only FFmpeg")
         print()
-        print()
-        print()
-        print("      1. Clean/Purge Install")
-        print()
-        print("      2. Check/Complete Install")
-        print()
-        print()
-        print()
+        print("      4. Re-Create Only Json/Ini")
         print()
         print()
         print()
         print("=" * 80)
-        choice = input("Selection; Menu Options = 1-2, Exit Batch = X: ").strip().upper()
+        choice = input("Selection; Menu Options = 1-4, Exit Batch = X: ").strip().upper()
         if choice == "1":
             return "clean"
         if choice == "2":
             return "check"
+        if choice == "3":
+            return "ffmpeg_only"
+        if choice == "4":
+            return "constants_only"
         if choice == "X":
             print("Exiting...")
             sys.exit(0)
@@ -1601,7 +1715,7 @@ def apply_ffmpeg_choice(cpu, vulkan, force=False) -> tuple:
 # ---------------------------------------------------------------------------
 
 def do_clean(pre_vulkan=None):
-    print("\n*** CLEAN / PURGE INSTALL ***")
+    print("\n*** CLEAN / PURGE INSTALL ALL ***")
     print(f"  FFmpeg mode : {FFMPEG_MODE}")
     ensure_dirs()
     cpu = detect_cpu_features()
@@ -1622,7 +1736,7 @@ def do_clean(pre_vulkan=None):
 
 
 def do_check(pre_vulkan=None):
-    print("\n*** CHECK / COMPLETE INSTALL ***")
+    print("\n*** CHECK / REINSTALL ALL ***")
     print(f"  FFmpeg mode : {FFMPEG_MODE}")
     ensure_dirs()
     cpu = detect_cpu_features()
@@ -1641,20 +1755,86 @@ def do_check(pre_vulkan=None):
     write_constants(cpu, vulkan, ff_path or ffmpeg_present(), ff_type)
     run_maintenance(ff_type)
     print_status(cpu, vulkan)
-    print("\nCheck / complete finished.")
+    print("\nCheck / reinstall finished.")
+
+
+def do_ffmpeg_only(pre_vulkan=None):
+    """Reinstall FFmpeg only (prebuilt or compile); leave VENV/packages alone."""
+    print("\n*** RE-INSTALL ONLY FFMPEG ***")
+    print(f"  FFmpeg mode : {FFMPEG_MODE}")
+    ensure_dirs()
+    cpu = detect_cpu_features()
+    vulkan = pre_vulkan if pre_vulkan is not None else detect_vulkan()
+    vulkan = apply_vulkan_selection(vulkan, SELECTED_GPU_INDEX)
+    print(f"  Detected CPU : {cpu.get('cpu_brand')}  ({cpu.get('logical_cores')} threads)")
+    print(f"  Vulkan       : {vulkan.get('present')}  {vulkan.get('api_version')}  "
+          f"{vulkan.get('device_name')}")
+
+    ff_path, ff_type = apply_ffmpeg_choice(cpu, vulkan, force=True)
+    # Preserve existing dlib path etc.; refresh constants with new ffmpeg info.
+    write_constants(cpu, vulkan, ff_path or ffmpeg_present(), ff_type)
+    run_maintenance(ff_type)
+    print_status(cpu, vulkan)
+    print("\nFFmpeg-only reinstall finished.")
+
+
+def do_constants_only(pre_vulkan=None):
+    """Re-detect hardware and rewrite constants.ini / defaults only."""
+    print("\n*** RE-CREATE ONLY JSON / INI ***")
+    ensure_dirs()
+    cpu = detect_cpu_features()
+    vulkan = pre_vulkan if pre_vulkan is not None else detect_vulkan()
+    vulkan = apply_vulkan_selection(vulkan, SELECTED_GPU_INDEX)
+    print(f"  Detected CPU : {cpu.get('cpu_brand')}  ({cpu.get('logical_cores')} threads)")
+    print(f"  Vulkan       : {vulkan.get('present')}  {vulkan.get('api_version')}  "
+          f"{vulkan.get('device_name')}")
+
+    ff_path = ffmpeg_present()
+    # Infer type from existing constants or path mode.
+    existing_type = ""
+    ini = DATA / "constants.ini"
+    if ini.exists():
+        try:
+            cfg = configparser.ConfigParser()
+            cfg.read(ini)
+            existing_type = cfg.get("install", "type", fallback="")
+        except Exception:
+            existing_type = ""
+    if not existing_type:
+        existing_type = "prebuilt" if ff_path else "none"
+
+    write_constants(cpu, vulkan, ff_path, existing_type)
+    # Ensure persistent.json exists with defaults for any missing keys.
+    from pathlib import Path as _P
+    pj = DATA / "persistent.json"
+    if not pj.exists():
+        import json as _json
+        defaults = {
+            "image1": "", "image2": "", "size": "720p", "fps": 30,
+            "duration": 2, "format": "mp4", "compression": "Regular",
+            "output_dir": "output", "last_output": "", "last_image_dir": "",
+        }
+        with open(pj, "w", encoding="utf-8") as f:
+            _json.dump(defaults, f, indent=2)
+        print("  Created data/persistent.json with defaults.")
+    else:
+        print("  data/persistent.json already present (left unchanged).")
+    print_status(cpu, vulkan)
+    print("\nConstants / JSON refresh finished.")
 
 
 def main():
     global INSTALL_MODE, FFMPEG_MODE, SELECTED_GPU_INDEX
 
     # ---- 1. Initialize ----
+    clear_screen()
     print("=" * 70)
     print("  Image-Morph Installer")
     print("=" * 70)
+    print()
+    print("Initializing...")
     print(f"  Project root : {ROOT}")
     print(f"  Python       : {sys.version}")
-    print()
-    print("  Initializing...")
     ensure_dirs()
     # Detect Vulkan early so GPU menu can run before heavy work
     early_vulkan = detect_vulkan()
@@ -1671,12 +1851,15 @@ def main():
     # ---- 2. Install Method menu ----
     INSTALL_MODE = show_install_method_menu()
 
-    # ---- 3. FFmpeg Options menu ----
-    FFMPEG_MODE = show_ffmpeg_options_menu()
+    # ---- 3. FFmpeg Options menu (not needed for constants-only) ----
+    FFMPEG_MODE = None
+    if INSTALL_MODE != "constants_only":
+        FFMPEG_MODE = show_ffmpeg_options_menu()
+    else:
+        FFMPEG_MODE = "none"
 
     # ---- 4. GPU Selection menu ----
     # Only when compiling for Vulkan AND more than one Vulkan GPU is present.
-    # CPU/prebuilt path does not need a GPU choice.
     device_list = early_vulkan.get("device_list") or []
     SELECTED_GPU_INDEX = 0
     if (FFMPEG_MODE == "compile"
@@ -1703,8 +1886,14 @@ def main():
 
     if INSTALL_MODE == "clean":
         do_clean(early_vulkan)
-    else:
+    elif INSTALL_MODE == "check":
         do_check(early_vulkan)
+    elif INSTALL_MODE == "ffmpeg_only":
+        do_ffmpeg_only(early_vulkan)
+    elif INSTALL_MODE == "constants_only":
+        do_constants_only(early_vulkan)
+    else:
+        print(f"  Unknown install mode: {INSTALL_MODE}")
 
     print("\nYou can now run the main program from the batch menu.")
     input("\nPress Enter to close...")

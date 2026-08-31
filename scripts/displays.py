@@ -4,6 +4,7 @@ All text menus, status displays, and user input helpers.
 
 import os
 import sys
+import time
 from pathlib import Path
 
 from scripts.configure import (
@@ -65,8 +66,21 @@ def show_main_menu():
     return choice
 
 
+def _brief_ack(msg: str, seconds: float = 2.0):
+    """Show a short status line, wait, then return to the caller (no Enter)."""
+    print(msg)
+    time.sleep(seconds)
+
+
 def configure_image(which: int):
-    """Prompt user for an image path (1 or 2)."""
+    """Prompt user for an image path (1 or 2).
+
+    Prefills the editable input with the last-used folder (no filename) so the
+    user can type/paste only the new filename when staying in the same folder,
+    or edit the whole path when switching folders. After a successful set the
+    folder of that path is stored in settings['last_image_dir']. On return we
+    wait 2 seconds instead of requiring Enter.
+    """
     clear_screen()
     print_header(f"Configure Image {which}")
     print()
@@ -74,31 +88,52 @@ def configure_image(which: int):
     print("Supported: .jpg .jpeg .png .bmp .webp .tiff")
     print("Example: C:\\Users\\You\\Pictures\\photo.jpg")
     print()
-    current = settings.get(f"image{which}", "")
+    current = settings.get(f"image{which}", "") or ""
+    last_dir = (settings.get("last_image_dir") or "").strip()
     if current:
         print(f"Current: {current}")
+    elif last_dir:
+        print(f"Last folder: {last_dir}")
     print()
-    path = input("Full path (or Enter to keep current, 'c' to clear): ").strip().strip('"')
+    # Prefill suggestion shown in the prompt; user can edit it fully.
+    prefill = ""
+    if last_dir:
+        # Ensure trailing separator so appending a filename is natural.
+        prefill = last_dir if last_dir.endswith(("\\", "/")) else last_dir + os.sep
+    prompt = "Full path (or Enter to keep current, 'c' to clear)"
+    if prefill:
+        prompt += f"\n  [{prefill}]"
+    prompt += ": "
+    raw = input(prompt).strip().strip('"')
 
-    if path.lower() == "c":
+    if raw.lower() == "c":
         settings[f"image{which}"] = ""
         save_settings()
-        print("Cleared.")
-        pause()
+        _brief_ack("Cleared.")
         return
 
-    if not path:
-        print("Kept current value.")
-        pause()
+    if not raw:
+        # Keep current image path; do not change last_image_dir.
+        _brief_ack("Kept current value.")
         return
+
+    path = raw
+    # If the user typed only a filename (no path separators) and we have a
+    # last folder, join them. Full paths with separators are used as-is.
+    if last_dir and (os.sep not in path) and ("/" not in path) and (":" not in path):
+        path = str(Path(last_dir) / path)
 
     if validate_image_path(path):
         settings[f"image{which}"] = path
+        # Remember folder for the next prompt (either image 1 or 2).
+        try:
+            settings["last_image_dir"] = str(Path(path).resolve().parent)
+        except Exception:
+            settings["last_image_dir"] = str(Path(path).parent)
         save_settings()
-        print(f"Image {which} set to: {path}")
+        _brief_ack(f"Image {which} set to: {path}")
     else:
-        print("ERROR: File not found or unsupported format.")
-    pause()
+        _brief_ack("ERROR: File not found or unsupported format.")
 
 
 def configure_output_options():
@@ -201,6 +236,7 @@ def show_generation_header():
     print("  Recording frames to memory / temp, then encoding...")
     print()
     from pathlib import Path
+    from scripts.configure import get_const
     src1 = Path(settings.get("image1", "")).name or "(not set)"
     src2 = Path(settings.get("image2", "")).name or "(not set)"
     print(f"  Source 1: {src1}")
@@ -210,6 +246,11 @@ def show_generation_header():
     print(f"  Output: {w}x{h} @ {settings.get('fps')}fps  "
           f"{settings.get('duration')}s  {settings.get('format')}  "
           f"({settings.get('compression')})")
+    install_type = get_const("install", "type", "none") or "none"
+    path_mode = get_const("install", "ffmpeg_path_mode", "cpu") or "cpu"
+    threads = get_const("cpu", "default_threads", "4") or "4"
+    print(f"  FFmpeg install: {install_type}  (path mode: {path_mode})")
+    print(f"  Threads       : {threads}")
     print()
     sys.stdout.flush()
 

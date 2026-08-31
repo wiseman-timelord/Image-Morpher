@@ -29,7 +29,10 @@ DEFAULTS = {
     "format": "mp4",
     "compression": "Regular",
     "output_dir": str(OUTPUT_DIR),
-    "last_output": ""
+    "last_output": "",
+    # Last folder used when picking an image path (no trailing filename).
+    # Blank on first run; updated whenever a valid full path is accepted.
+    "last_image_dir": "",
 }
 
 SIZE_MAP = {
@@ -134,10 +137,18 @@ def get_const(section: str, key: str, default: str = "") -> str:
 
 
 def is_vulkan_install() -> bool:
-    """True only when install explicitly targeted Vulkan compile path."""
+    """True only when install explicitly targeted Vulkan compile path.
+
+    Prebuilt essentials builds from gyan.dev ship libx264 and do not
+    include a working h264_vulkan encoder. Only the compile_vulkan
+    install type (and an explicit ffmpeg_path_mode=vulkan) may request
+    the hardware path. Matching on a bare substring "vulkan" inside type
+    was too broad and let stale constants force the HW encoder onto a
+    CPU-only binary.
+    """
     t = get_const("install", "type", "none").lower()
     mode = get_const("install", "ffmpeg_path_mode", "cpu").lower()
-    return mode == "vulkan" or "vulkan" in t or t == "compile_vulkan"
+    return mode == "vulkan" or t == "compile_vulkan"
 
 
 def save_constants():
@@ -187,14 +198,12 @@ def get_crf():
 
 def get_codec():
     """
-    Return codec name for current format.
+    Return preferred codec name for current format.
 
-    A Vulkan-compiled ffmpeg (see installer.py's install_ffmpeg_compile) is
-    built without libx264/libx265 – there's no --enable-libx264 flag and no
-    x264 package in the MSYS2 package list, on purpose, since the point of
-    that build is GPU encode instead. For mp4/avi we must therefore ask for
-    the h264_vulkan hardware encoder rather than libx264 on that install, or
-    ffmpeg has no encoder at all that understands the requested codec.
+    Vulkan-compiled builds enable both h264_vulkan (GPU) and libx264 (CPU).
+    Prefer h264_vulkan when the install targeted Vulkan; encode_with_ffmpeg
+    retries with libx264 if the GPU/driver lacks Vulkan Video encode
+    (e.g. RX 470, GTX 1060 often expose Vulkan but not VK_KHR_video_encode_h264).
     """
     fmt = settings.get("format", "mp4")
     if fmt in ("mp4", "avi") and is_vulkan_install():
